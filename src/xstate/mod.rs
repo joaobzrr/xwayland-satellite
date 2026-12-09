@@ -717,17 +717,23 @@ impl XState {
     }
 
     fn get_wm_name(&self, window: x::Window) -> XResult<Option<WmName>> {
-        let cookie = self.get_property_cookie(window, x::ATOM_WM_NAME, x::ATOM_STRING, 256);
+        let cookie = self.get_property_cookie(window, x::ATOM_WM_NAME, x::ATOM_ANY, 256);
         let resolver = |reply: x::GetPropertyReply| {
+            let property_type = reply.r#type();
+            if property_type != x::ATOM_STRING && property_type != self.atoms.utf8_string {
+                return None;
+            }
+
             let data: &[u8] = reply.value();
             // strip trailing zeros or wayland-rs will lose its mind
             // https://github.com/Smithay/wayland-rs/issues/748
             let data = data.split(|byte| *byte == 0).next().unwrap();
             let name = String::from_utf8_lossy(data).to_string();
-            WmName::WmName(name)
+            Some(WmName::WmName(name))
         };
-
-        PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
+        PropertyCookieWrapper::new(&self.connection, cookie)
+            .resolve(resolver)
+            .map(Option::flatten)
     }
 
     fn get_net_wm_name(&self, window: x::Window) -> XResult<Option<WmName>> {
@@ -857,7 +863,9 @@ impl XState {
                 server_state.set_size_hints(window, hints);
             }
             x if x == x::ATOM_WM_NAME => {
-                let name = unwrap_or_skip_bad_window_ret!(self.get_wm_name(window)).unwrap();
+                let Some(name) = unwrap_or_skip_bad_window_ret!(self.get_wm_name(window)) else {
+                    return;
+                };
                 server_state.set_win_title(window, name);
             }
             x if x == self.atoms.net_wm_name => {
