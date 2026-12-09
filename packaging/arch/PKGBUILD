@@ -1,0 +1,42 @@
+# Maintainer: joaobzrr (GitHub: https://github.com/joaobzrr)
+pkgname=xwayland-satellite-patched
+pkgver=0.8.3.1
+pkgrel=1
+pkgdesc="XWayland Satellite with downstream window-metadata improvements"
+arch=('x86_64')
+url="https://github.com/joaobzrr/xwayland-satellite"
+license=('MPL-2.0')
+depends=('glibc' 'libgcc' 'libxcb' 'xcb-util-cursor' 'xorg-xwayland')
+makedepends=('cargo' 'clang' 'pkgconf')
+provides=('xwayland-satellite')
+conflicts=('xwayland-satellite')
+source=("xwayland-satellite-0.8.3-downstream.1.tar.gz::https://github.com/joaobzrr/xwayland-satellite/archive/refs/tags/v0.8.3-downstream.1.tar.gz")
+sha256sums=('53be49a3f952f127853842605f101c93ce6f00a5f7a7315fe68f4487ec127d39')
+
+prepare() {
+  cd "$srcdir/xwayland-satellite-0.8.3-downstream.1"
+
+  export RUSTUP_TOOLCHAIN=stable
+
+  cargo fetch --locked --target x86_64-unknown-linux-gnu
+}
+
+build() {
+  cd "$srcdir/xwayland-satellite-0.8.3-downstream.1"
+
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+
+  cargo build --frozen --release
+}
+
+package() {
+  cd "xwayland-satellite-0.8.3-downstream.1"
+
+  install -Dm755 target/release/xwayland-satellite \
+    "$pkgdir/usr/bin/xwayland-satellite"
+  install -Dm644 LICENSE \
+    "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 xwayland-satellite.man \
+    "$pkgdir/usr/share/man/man1/xwayland-satellite.1"
+}
