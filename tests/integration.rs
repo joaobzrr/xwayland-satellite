@@ -376,6 +376,7 @@ xcb::atoms_struct! {
         win_type_combo => b"_NET_WM_WINDOW_TYPE_COMBO",
         motif_wm_hints => b"_MOTIF_WM_HINTS" only_if_exists = false,
         wm_hints => b"WM_HINTS",
+        utf8_string => b"UTF8_STRING",
         mime1 => b"text/plain" only_if_exists = false,
         mime2 => b"blah/blah" only_if_exists = false,
         incr => b"INCR",
@@ -2408,5 +2409,203 @@ fn client_init_resize() {
         matches!(data.resizing, Some(xdg_toplevel::ResizeEdge::BottomRight)),
         "Got wrong resizing edge: {:?}",
         data.resizing
+    );
+}
+
+#[test]
+fn app_id_falls_back_to_transient_parent_class() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+
+    let parent = connection.new_window(connection.root, 0, 0, 100, 100, false);
+    connection.set_property(
+        parent,
+        x::ATOM_STRING,
+        x::ATOM_WM_CLASS,
+        b"instance\0parent-class\0",
+    );
+    f.map_as_toplevel(&mut connection, parent);
+
+    let child = connection.new_window(connection.root, 0, 0, 50, 50, false);
+    connection.set_property(
+        child,
+        x::ATOM_WINDOW,
+        connection.atoms.transient_for,
+        &[parent],
+    );
+    let child_surface = f.map_as_toplevel(&mut connection, child);
+
+    let data = f.testwl.get_surface_data(child_surface).unwrap();
+    assert_eq!(
+        data.toplevel().app_id.as_deref(),
+        Some("parent-class"),
+        "transient child without WM_CLASS should inherit the parent app ID"
+    );
+}
+
+#[test]
+fn app_id_empty_class_falls_back_to_transient_parent_class() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+
+    let parent = connection.new_window(connection.root, 0, 0, 100, 100, false);
+    connection.set_property(
+        parent,
+        x::ATOM_STRING,
+        x::ATOM_WM_CLASS,
+        b"instance\0parent-class\0",
+    );
+    f.map_as_toplevel(&mut connection, parent);
+
+    let child = connection.new_window(connection.root, 0, 0, 50, 50, false);
+    connection.set_property(
+        child,
+        x::ATOM_WINDOW,
+        connection.atoms.transient_for,
+        &[parent],
+    );
+    connection.set_property(child, x::ATOM_STRING, x::ATOM_WM_CLASS, b"");
+    let child_surface = f.map_as_toplevel(&mut connection, child);
+
+    let data = f.testwl.get_surface_data(child_surface).unwrap();
+    assert_eq!(
+        data.toplevel().app_id.as_deref(),
+        Some("parent-class"),
+        "empty WM_CLASS should not override the transient parent app ID"
+    );
+}
+
+#[test]
+fn app_id_own_class_takes_precedence_over_transient_parent() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+
+    let parent = connection.new_window(connection.root, 0, 0, 100, 100, false);
+    connection.set_property(
+        parent,
+        x::ATOM_STRING,
+        x::ATOM_WM_CLASS,
+        b"instance\0parent-class\0",
+    );
+    f.map_as_toplevel(&mut connection, parent);
+
+    let child = connection.new_window(connection.root, 0, 0, 50, 50, false);
+    connection.set_property(
+        child,
+        x::ATOM_WINDOW,
+        connection.atoms.transient_for,
+        &[parent],
+    );
+    connection.set_property(
+        child,
+        x::ATOM_STRING,
+        x::ATOM_WM_CLASS,
+        b"instance\0child-class\0",
+    );
+    let child_surface = f.map_as_toplevel(&mut connection, child);
+
+    let data = f.testwl.get_surface_data(child_surface).unwrap();
+    assert_eq!(
+        data.toplevel().app_id.as_deref(),
+        Some("child-class"),
+        "a child's own WM_CLASS should take precedence over the transient parent"
+    );
+}
+
+#[test]
+fn wm_name_utf8_string_accepted_on_initial_map() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+
+    connection.set_property(
+        window,
+        connection.atoms.utf8_string,
+        x::ATOM_WM_NAME,
+        "Título — 日本語".as_bytes(),
+    );
+    let surface = f.map_as_toplevel(&mut connection, window);
+
+    let data = f.testwl.get_surface_data(surface).unwrap();
+    assert_eq!(
+        data.toplevel().title.as_deref(),
+        Some("Título — 日本語"),
+        "UTF8_STRING WM_NAME should become the Wayland title"
+    );
+}
+
+#[test]
+fn wm_name_utf8_string_accepted_on_property_update() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+
+    connection.set_property(window, x::ATOM_STRING, x::ATOM_WM_NAME, b"initial");
+    let surface = f.map_as_toplevel(&mut connection, window);
+
+    let data = f.testwl.get_surface_data(surface).unwrap();
+    assert_eq!(data.toplevel().title.as_deref(), Some("initial"));
+
+    connection.set_property(
+        window,
+        connection.atoms.utf8_string,
+        x::ATOM_WM_NAME,
+        "Título atualizado".as_bytes(),
+    );
+    f.wait_and_dispatch();
+
+    let data = f.testwl.get_surface_data(surface).unwrap();
+    assert_eq!(
+        data.toplevel().title.as_deref(),
+        Some("Título atualizado"),
+        "UTF8_STRING WM_NAME updates should replace the previous title"
+    );
+}
+
+#[test]
+fn wm_name_invalid_type_does_not_overwrite_valid_title() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+
+    connection.set_property(window, x::ATOM_STRING, x::ATOM_WM_NAME, b"valid");
+    let surface = f.map_as_toplevel(&mut connection, window);
+
+    let data = f.testwl.get_surface_data(surface).unwrap();
+    assert_eq!(data.toplevel().title.as_deref(), Some("valid"));
+
+    connection.set_property(window, x::ATOM_ATOM, x::ATOM_WM_NAME, &[x::ATOM_ATOM]);
+    // An invalid WM_NAME must not produce a title update. Use a separate
+    // WM_CLASS change to synchronize on the same X11 event batch and provide a
+    // Wayland event for the fixture to wait on.
+    connection.set_property(
+        window,
+        x::ATOM_STRING,
+        x::ATOM_WM_CLASS,
+        b"instance\0class\0",
+    );
+    f.wait_and_dispatch();
+
+    let data = f.testwl.get_surface_data(surface).unwrap();
+    assert_eq!(
+        data.toplevel().title.as_deref(),
+        Some("valid"),
+        "an invalid WM_NAME property type should not overwrite the valid title"
+    );
+}
+
+#[test]
+fn wm_name_missing_on_initial_map_does_not_create_empty_title() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 20, 20, false);
+
+    let surface = f.map_as_toplevel(&mut connection, window);
+
+    let data = f.testwl.get_surface_data(surface).unwrap();
+    assert!(
+        data.toplevel().title.is_none(),
+        "a missing WM_NAME should not fabricate an empty title: {:?}",
+        data.toplevel().title
     );
 }
