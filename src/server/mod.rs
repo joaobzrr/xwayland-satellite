@@ -1492,11 +1492,22 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             let id = self.windows.get(&win).copied()?;
             Some(self.world.get::<&WindowData>(id).unwrap())
         });
+        let transient_parent_class = window.attrs.transient_for.and_then(|parent| {
+            let id = self.windows.get(&parent).copied()?;
+            self.world.get::<&WindowData>(id).ok()?.attrs.class.clone()
+        });
         if let Some(class) = window
             .attrs
             .class
             .as_ref()
-            .or(group.as_ref().and_then(|g| g.attrs.class.as_ref()))
+            .filter(|class| !class.is_empty())
+            .or(group
+                .as_ref()
+                .and_then(|g| g.attrs.class.as_ref())
+                .filter(|class| !class.is_empty()))
+            .or(transient_parent_class
+                .as_ref()
+                .filter(|class| !class.is_empty()))
         {
             toplevel.set_app_id(class.to_string());
         }
