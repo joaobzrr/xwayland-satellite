@@ -10,9 +10,12 @@ arch=('x86_64')
 url="https://github.com/joaobzrr/xwayland-satellite"
 license=('MPL-2.0')
 depends=('glibc' 'libgcc' 'libxcb' 'xcb-util-cursor' 'xorg-xwayland')
-makedepends=('cargo' 'clang' 'pkgconf')
+makedepends=('cargo' 'clang' 'pkgconf' 'git')
 options=(!lto)
-source=("xwayland-satellite-wo0092::git+file:///home/bzrr/dev/xwayland-satellite-shape-experiment/source#commit=f62aee59ded1401a0c43752fd270447cb6cd9604")
+# The experimental package keeps its own source identity (the validated
+# WO0107 revision). Both revisions are reachable from the published fork.
+_source_commit=f62aee59ded1401a0c43752fd270447cb6cd9604
+source=("xwayland-satellite-wo0092::git+https://github.com/joaobzrr/xwayland-satellite.git#commit=${_source_commit}")
 sha256sums=('SKIP')
 
 prepare() {

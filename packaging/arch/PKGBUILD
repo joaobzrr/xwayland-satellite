@@ -1,20 +1,24 @@
 # Maintainer: joaobzrr (GitHub: https://github.com/joaobzrr)
 pkgname=xwayland-satellite-patched
-pkgver=0.8.3.1
+pkgver=0.8.3.2
 pkgrel=1
-pkgdesc="XWayland Satellite with downstream window-metadata improvements"
+pkgdesc="XWayland Satellite with downstream window-metadata and shape-aware presentation fixes"
 arch=('x86_64')
 url="https://github.com/joaobzrr/xwayland-satellite"
 license=('MPL-2.0')
 depends=('glibc' 'libgcc' 'libxcb' 'xcb-util-cursor' 'xorg-xwayland')
-makedepends=('cargo' 'clang' 'pkgconf')
+makedepends=('cargo' 'clang' 'pkgconf' 'git')
 provides=('xwayland-satellite')
 conflicts=('xwayland-satellite')
-source=("xwayland-satellite-0.8.3-downstream.1.tar.gz::https://github.com/joaobzrr/xwayland-satellite/archive/refs/tags/v0.8.3-downstream.1.tar.gz")
-sha256sums=('53be49a3f952f127853842605f101c93ce6f00a5f7a7315fe68f4487ec127d39')
+# The production package tracks the exact deployed consolidated source commit.
+# The source is the published owner fork and is pinned to an immutable revision,
+# not to the mutable downstream branch or a local checkout.
+_source_commit=042cb604f3f2b6e3dd4dfd6550365153ebe341cb
+source=("xwayland-satellite-wo0109::git+https://github.com/joaobzrr/xwayland-satellite.git#commit=${_source_commit}")
+sha256sums=('SKIP')
 
 prepare() {
-  cd "$srcdir/xwayland-satellite-0.8.3-downstream.1"
+  cd "$srcdir/xwayland-satellite-wo0109"
 
   export RUSTUP_TOOLCHAIN=stable
 
@@ -22,7 +26,7 @@ prepare() {
 }
 
 build() {
-  cd "$srcdir/xwayland-satellite-0.8.3-downstream.1"
+  cd "$srcdir/xwayland-satellite-wo0109"
 
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
@@ -31,7 +35,7 @@ build() {
 }
 
 package() {
-  cd "xwayland-satellite-0.8.3-downstream.1"
+  cd "$srcdir/xwayland-satellite-wo0109"
 
   install -Dm755 target/release/xwayland-satellite \
     "$pkgdir/usr/bin/xwayland-satellite"
