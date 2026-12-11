@@ -42,13 +42,37 @@ pub fn event(name: &str, args: Arguments<'_>) {
     );
 }
 
+#[cfg(test)]
+static DIGEST_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// Hash the frame only when provenance tracing is enabled. Callers must not
+/// pay the O(frame-size) cost on the normal production path.
+pub fn digest_if_enabled(bytes: &[u8]) -> u64 {
+    digest_if(enabled(), bytes)
+}
+
+fn digest_if(enabled: bool, bytes: &[u8]) -> u64 {
+    if enabled {
+        digest(bytes)
+    } else {
+        0
+    }
+}
+
 pub fn digest(bytes: &[u8]) -> u64 {
+    #[cfg(test)]
+    DIGEST_CALLS.fetch_add(1, Ordering::Relaxed);
     let mut h = 1469598103934665603u64;
     for b in bytes {
         h ^= u64::from(*b);
         h = h.wrapping_mul(1099511628211);
     }
     h
+}
+
+#[cfg(test)]
+pub(crate) fn digest_call_count() -> u64 {
+    DIGEST_CALLS.load(Ordering::Relaxed)
 }
 
 pub fn sample_bgra(bytes: &[u8], width: u16, height: u16, x: u16, y: u16) -> u32 {
@@ -67,4 +91,25 @@ macro_rules! prov {
     ($name:expr, $($arg:tt)*) => {
         $crate::server::trace::event($name, format_args!($($arg)*))
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_digest_does_not_touch_the_bytes() {
+        let before = digest_call_count();
+        let out = digest_if(false, &[0u8; 4096]);
+        assert_eq!(out, 0);
+        assert_eq!(digest_call_count(), before);
+    }
+
+    #[test]
+    fn enabled_digest_hashes_once() {
+        let before = digest_call_count();
+        let out = digest_if(true, &[0u8; 4096]);
+        assert_ne!(out, 0);
+        assert_eq!(digest_call_count(), before + 1);
+    }
 }

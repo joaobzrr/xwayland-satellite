@@ -7,7 +7,7 @@
 // A diagnostic dump can be enabled with XWS_SHAPE_DUMP=<dir>; it is only used
 // for Stage 2 verification.
 
-use xcb::{composite, x, Xid};
+use xcb::{composite, render, x, Xid};
 
 #[derive(Debug)]
 pub struct SourceVisual {
@@ -16,6 +16,9 @@ pub struct SourceVisual {
     pub red_mask: u32,
     pub green_mask: u32,
     pub blue_mask: u32,
+    /// True only when the XRender format for this visual has a real alpha
+    /// channel. Depth 32 alone is not sufficient evidence.
+    pub has_alpha: bool,
 }
 
 #[derive(Debug)]
@@ -26,6 +29,35 @@ pub struct MaskedFrame {
     pub bytes: Vec<u8>,
     pub source_digest: u64,
     pub masked_digest: u64,
+}
+
+/// Ask XRender whether the visual's picture format has a real alpha channel.
+///
+/// X11 depth 32 is not by itself proof of an alpha channel. Xwayland exposes
+/// ARGB visuals through XRender; if the query fails for a 32-bit visual we
+/// refuse the capture and let the caller use the explicit passthrough/retain
+/// policy instead of guessing.
+fn visual_has_alpha(connection: &xcb::Connection, visual_id: u32) -> Option<bool> {
+    let reply = connection
+        .wait_for_reply(connection.send_request(&render::QueryPictFormats {}))
+        .ok()?;
+    for screen in reply.screens() {
+        for depth in screen.depths() {
+            for pict_visual in depth.visuals() {
+                if pict_visual.visual == visual_id {
+                    let format = reply
+                        .formats()
+                        .iter()
+                        .find(|f| f.id() == pict_visual.format)?;
+                    return Some(
+                        format.r#type() == render::PictType::Direct
+                            && format.direct().alpha_mask != 0,
+                    );
+                }
+            }
+        }
+    }
+    Some(false)
 }
 
 fn find_visual(connection: &xcb::Connection, visual_id: u32) -> Option<SourceVisual> {
@@ -40,12 +72,26 @@ fn find_visual(connection: &xcb::Connection, visual_id: u32) -> Option<SourceVis
                         .find(|f| f.depth() == depth.depth())
                         .map(|f| f.bits_per_pixel())
                         .unwrap_or(0);
+                    let has_alpha = if depth.depth() >= 32 {
+                        match visual_has_alpha(connection, visual_id) {
+                            Some(value) => value,
+                            None => {
+                                log::warn!(
+                                    "could not query XRender format for 32-bit visual 0x{visual_id:x}; refusing shape capture"
+                                );
+                                return None;
+                            }
+                        }
+                    } else {
+                        false
+                    };
                     return Some(SourceVisual {
                         depth: depth.depth(),
                         bits_per_pixel,
                         red_mask: visual.red_mask(),
                         green_mask: visual.green_mask(),
                         blue_mask: visual.blue_mask(),
+                        has_alpha,
                     });
                 }
             }
@@ -66,7 +112,10 @@ fn channel(value: u32, mask: u32) -> u8 {
 ///
 /// `data` is the raw X GetImage payload; `stride` is its row stride.
 /// Outside the region all four channels are zeroed. Inside, source RGB is
-/// preserved and alpha is preserved for 32-bit visuals (0xff for 24-bit).
+/// preserved. Alpha is preserved only when XRender reports a real alpha
+/// channel; otherwise it is set to 0xff. Source pixels are expected to already
+/// be premultiplied (Wayland ARGB8888 and Windows `AC_SRC_ALPHA`); they are
+/// not premultiplied a second time here.
 pub fn convert_and_mask(
     data: &[u8],
     width: u16,
@@ -102,7 +151,7 @@ pub fn convert_and_mask(
             let r = channel(pixel, visual.red_mask);
             let g = channel(pixel, visual.green_mask);
             let b = channel(pixel, visual.blue_mask);
-            let a = if visual.depth == 32 {
+            let a = if visual.has_alpha {
                 (pixel >> 24) as u8
             } else {
                 0xff
@@ -188,8 +237,8 @@ pub fn capture_masked(
     }
 
     let bytes = convert_and_mask(data, width, height, stride, &visual, region);
-    let source_digest = crate::server::trace::digest(data);
-    let masked_digest = crate::server::trace::digest(&bytes);
+    let source_digest = crate::server::trace::digest_if_enabled(data);
+    let masked_digest = crate::server::trace::digest_if_enabled(&bytes);
 
     // Diagnostic: dump the pre-mask converted source for the exact window.
     if let Ok(dir) = std::env::var("XWS_SHAPE_SOURCE_DUMP") {
@@ -316,6 +365,7 @@ mod tests {
             red_mask: 0x00ff0000,
             green_mask: 0x0000ff00,
             blue_mask: 0x000000ff,
+            has_alpha: true,
         }
     }
 
@@ -367,7 +417,38 @@ mod tests {
         let (data, stride) = buf(1, 1);
         let mut v = visual();
         v.depth = 24;
+        v.has_alpha = false;
         let out = convert_and_mask(&data, 1, 1, stride, &v, &[rect(0, 0, 1, 1)]);
         assert_eq!(out[3], 0xff);
+    }
+
+    #[test]
+    fn depth_32_without_alpha_is_forced_opaque() {
+        let (data, stride) = buf(1, 1);
+        let mut v = visual();
+        v.has_alpha = false;
+        let out = convert_and_mask(&data, 1, 1, stride, &v, &[rect(0, 0, 1, 1)]);
+        assert_eq!(out[3], 0xff);
+    }
+
+    #[test]
+    fn real_alpha_preserves_partial_value() {
+        let (data, stride) = buf(1, 1);
+        let out = convert_and_mask(&data, 1, 1, stride, &visual(), &[rect(0, 0, 1, 1)]);
+        assert_eq!(&out[0..4], &[0x08, 0x10, 0x20, 0x40]);
+    }
+
+    #[test]
+    fn mixed_interior_pixels_are_preserved() {
+        let stride = 2 * 4;
+        let mut data = vec![0u8; stride * 2];
+        let opaque = 0xffff_ffffu32;
+        let partial: u32 = (0x80 << 24) | (0x40 << 16) | (0x20 << 8) | 0x10;
+        data[0..4].copy_from_slice(&opaque.to_le_bytes());
+        data[4..8].copy_from_slice(&partial.to_le_bytes());
+        let out = convert_and_mask(&data, 2, 2, stride, &visual(), &[rect(0, 0, 2, 1)]);
+        assert_eq!(&out[0..4], &[0xff, 0xff, 0xff, 0xff]);
+        assert_eq!(&out[4..8], &[0x10, 0x20, 0x40, 0x80]);
+        assert!(out[8..].iter().all(|b| *b == 0));
     }
 }

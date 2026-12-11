@@ -103,6 +103,14 @@ impl Event for SurfaceEvents {
                     );
 
                     entity.get::<&mut SurfaceScaleFactor>().unwrap().0 = factor;
+                    if let Some(mut shaped) = entity.get::<&mut super::ShapedSurface>() {
+                        shaped.shape_dirty = true;
+                    }
+                    if (factor - 1.0).abs() > f64::EPSILON {
+                        warn!(
+                            "shape presentation is unsupported at scale {factor}; next commit uses the unmasked/retain policy"
+                        );
+                    }
 
                     if let Some(OnOutput(output)) = entity.get::<&OnOutput>().as_deref().copied() {
                         if update_output_scale(
@@ -182,6 +190,28 @@ impl Event for SurfaceEvents {
     }
 }
 
+fn forward_pending_frame_callback<S: X11Selection>(
+    state: &mut InnerServerState<S>,
+    target: Entity,
+) {
+    let Ok(data) = state.world.entity(target) else {
+        return;
+    };
+    let Some(surface) = data
+        .get::<&client::wl_surface::WlSurface>()
+        .map(|s| (*s).clone())
+    else {
+        return;
+    };
+    let Some(callback) = data.get::<&WlCallback>().map(|c| (*c).clone()) else {
+        return;
+    };
+    surface.frame(&state.qh, callback);
+    let _ = state
+        .world
+        .remove_one::<client::wl_callback::WlCallback>(target);
+}
+
 impl SurfaceEvents {
     fn surface_event(
         event: client::wl_surface::Event,
@@ -232,6 +262,14 @@ impl SurfaceEvents {
                     if state.fractional_scale.is_none() {
                         let output_scale = output_data.get::<&OutputScaleFactor>().unwrap().get();
                         data.get::<&mut SurfaceScaleFactor>().unwrap().0 = output_scale;
+                        if let Some(mut shaped) = data.get::<&mut super::ShapedSurface>() {
+                            shaped.shape_dirty = true;
+                        }
+                        if (output_scale - 1.0).abs() > f64::EPSILON {
+                            warn!(
+                                "shape presentation is unsupported at scale {output_scale}; next commit uses the unmasked/retain policy"
+                            );
+                        }
                         drop(query);
                         update_surface_viewport(
                             &state.world,
@@ -353,8 +391,14 @@ impl SurfaceEvents {
             .ok()
             .map(|w| *w)
             .is_some_and(|w| state.window_has_custom_shape(w));
-        if shaped && state.commit_shaped(target) {
-            return;
+        if shaped {
+            // A frame request made before the first configure is stored in the
+            // ECS. Forward it to the host surface before the replacement commit
+            // so the callback is associated with that commit and never lost.
+            forward_pending_frame_callback(state, target);
+            if state.commit_shaped(target) {
+                return;
+            }
         }
 
         let (surface, attach, callback) = state

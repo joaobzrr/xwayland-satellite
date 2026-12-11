@@ -139,6 +139,79 @@ enum ShapeMode {
     Shaped,
 }
 
+/// Maximum individual shaped frame accepted for SHM replacement.
+const MAX_SHAPED_FRAME_BYTES: usize = 256 * 1024 * 1024;
+/// Safety bound for the shared SHM pool high-water mark. SCTK grows the pool
+/// geometrically and the Wayland SHM pool size is a signed 32-bit value.
+const MAX_SHAPED_POOL_BYTES: usize = 1 << 30;
+
+/// Checked frame size for one replacement buffer. `width`/`height` are window
+/// pixel dimensions at scale 1.
+fn shaped_frame_len(width: i32, height: i32) -> Result<usize, String> {
+    if width <= 0 || height <= 0 {
+        return Err(format!("invalid frame dimensions {width}x{height}"));
+    }
+    let width = usize::try_from(width).map_err(|_| "width does not fit usize".to_string())?;
+    let height = usize::try_from(height).map_err(|_| "height does not fit usize".to_string())?;
+    let stride = width
+        .checked_mul(4)
+        .ok_or_else(|| "stride overflow".to_string())?;
+    let len = stride
+        .checked_mul(height)
+        .ok_or_else(|| "frame length overflow".to_string())?;
+    if len > MAX_SHAPED_FRAME_BYTES {
+        return Err(format!(
+            "frame {len} bytes exceeds the {MAX_SHAPED_FRAME_BYTES}-byte limit"
+        ));
+    }
+    // SCTK rounds slots to 64 bytes and passes the pool size to
+    // wl_shm_pool.resize as i32.
+    let aligned = len
+        .checked_add(63)
+        .ok_or_else(|| "aligned frame length overflow".to_string())?
+        & !63;
+    if aligned > i32::MAX as usize {
+        return Err(format!(
+            "aligned frame {aligned} bytes exceeds the Wayland i32 pool limit"
+        ));
+    }
+    Ok(len)
+}
+
+/// Reproduce SCTK's geometric pool-growth target and reject growth that would
+/// overflow the signed 32-bit Wayland pool size or the configured high-water
+/// limit.
+fn shaped_pool_target(current: usize, frame_len: usize) -> Result<usize, String> {
+    let aligned = frame_len
+        .checked_add(63)
+        .ok_or_else(|| "aligned frame length overflow".to_string())?
+        & !63;
+    let grow = current
+        .checked_add(aligned)
+        .ok_or_else(|| "pool growth overflow".to_string())?;
+    let double = current
+        .checked_mul(2)
+        .ok_or_else(|| "pool doubling overflow".to_string())?;
+    let target = grow.max(double);
+    if target > MAX_SHAPED_POOL_BYTES {
+        return Err(format!(
+            "pool target {target} bytes exceeds the {MAX_SHAPED_POOL_BYTES}-byte limit"
+        ));
+    }
+    if target > i32::MAX as usize {
+        return Err(format!(
+            "pool target {target} bytes exceeds the Wayland i32 pool limit"
+        ));
+    }
+    Ok(target)
+}
+
+/// Deterministically zero the whole SHM canvas. The canvas may be larger than
+/// the frame; clearing all of it guarantees no reused slot content survives.
+fn clear_canvas(canvas: &mut [u8]) {
+    canvas.fill(0);
+}
+
 /// Per-surface buffer-replacement state (Stage 3 slice 1).
 #[derive(Debug, Default)]
 struct ShapedSurface {
@@ -150,6 +223,8 @@ struct ShapedSurface {
     content_dirty: bool,
     shape_dirty: bool,
     presented: bool,
+    /// True after any successful presentation (masked, clear or passthrough).
+    has_frame: bool,
 }
 
 /// Normalized X11 ShapeBounding state for a window.
@@ -1177,9 +1252,15 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             scale
         );
 
-        // First core version: scale 1 only.
+        // Scale 1 only. Mark the shape dirty so the next client update cannot
+        // silently reuse an obsolete masked frame at another scale.
         if (scale - 1.0).abs() > f64::EPSILON {
-            return self.shape_failure(entity, &surface, width, height, custom, "scale != 1");
+            if let Ok(mut shaped) = self.world.get::<&mut ShapedSurface>(entity) {
+                shaped.shape_dirty = true;
+            }
+            let reason = format!("unsupported scale {scale}");
+            warn!("shape presentation for {window:?}: {reason}");
+            return self.shape_failure(entity, &surface, width, height, custom, &reason);
         }
 
         let capture_region = if custom {
@@ -1227,21 +1308,61 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             return self.shape_failure(entity, &surface, width, height, custom, &reason);
         }
 
-        // Take the pending source before borrowing the pool.
-        let source = self
-            .world
-            .get::<&mut ShapedSurface>(entity)
-            .ok()
-            .and_then(|mut s| s.pending_source.take());
-
-        let Some(pool) = self.shape_pool.as_mut() else {
-            warn!("shape pool unavailable for {window:?}");
-            if let Some(src) = source {
-                src.release();
+        let frame_len = match shaped_frame_len(width, height) {
+            Ok(len) => len,
+            Err(err) => {
+                warn!("shape frame rejected for {window:?}: {err}");
+                return self.shape_failure(entity, &surface, width, height, custom, &err);
             }
-            return false;
         };
-        let stride = width * 4;
+        if frame.bytes.len() != frame_len {
+            let err = format!(
+                "frame byte length {} != checked length {frame_len}",
+                frame.bytes.len()
+            );
+            warn!("shape frame rejected for {window:?}: {err}");
+            return self.shape_failure(entity, &surface, width, height, custom, &err);
+        }
+        let current_pool_len = match self.shape_pool.as_ref() {
+            Some(pool) => pool.len(),
+            None => {
+                return self.shape_failure(
+                    entity,
+                    &surface,
+                    width,
+                    height,
+                    custom,
+                    "shape pool unavailable",
+                );
+            }
+        };
+        if let Err(err) = shaped_pool_target(current_pool_len, frame_len) {
+            warn!("shape pool growth rejected for {window:?}: {err}");
+            return self.shape_failure(entity, &surface, width, height, custom, &err);
+        }
+        let stride = match width.checked_mul(4) {
+            Some(stride) => stride,
+            None => {
+                return self.shape_failure(
+                    entity,
+                    &surface,
+                    width,
+                    height,
+                    custom,
+                    "stride overflow",
+                );
+            }
+        };
+        let Some(pool) = self.shape_pool.as_mut() else {
+            return self.shape_failure(
+                entity,
+                &surface,
+                width,
+                height,
+                custom,
+                "shape pool unavailable",
+            );
+        };
         let (buffer, canvas) = match pool.create_buffer(
             width,
             height,
@@ -1250,38 +1371,43 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         ) {
             Ok(v) => v,
             Err(e) => {
-                warn!("shape buffer allocation failed for {window:?}: {e:?}");
-                if let Some(src) = source {
-                    src.release();
-                }
-                return self.shape_failure(entity, &surface, width, height, custom, "buffer allocation");
+                let reason = format!("buffer allocation: {e:?}");
+                warn!("shape buffer allocation failed for {window:?}: {reason}");
+                return self.shape_failure(entity, &surface, width, height, custom, &reason);
             }
         };
         // SlotPool may return a canvas larger than the requested buffer; only
         // the buffer's width/height/stride define what the compositor reads.
-        if canvas.len() < frame.bytes.len() {
-            warn!(
-                "shape buffer too small for {window:?}: canvas {} bytes, frame {} bytes",
-                canvas.len(),
-                frame.bytes.len()
+        if canvas.len() < frame_len {
+            let reason = format!(
+                "buffer too small: canvas {} bytes, frame {frame_len} bytes",
+                canvas.len()
             );
-            if let Some(src) = source {
-                src.release();
-            }
-            return self.shape_failure(entity, &surface, width, height, custom, "buffer too small");
+            warn!("shape buffer too small for {window:?}: {reason}");
+            return self.shape_failure(entity, &surface, width, height, custom, &reason);
         }
-        canvas[..frame.bytes.len()].copy_from_slice(&frame.bytes);
+        canvas[..frame_len].copy_from_slice(&frame.bytes);
 
         if buffer.attach_to(&surface).is_err() {
-            warn!("shape buffer attach failed for {window:?}");
-            if let Some(src) = source {
-                src.release();
-            }
-            return false;
+            return self.shape_failure(
+                entity,
+                &surface,
+                width,
+                height,
+                custom,
+                "replacement buffer attach",
+            );
         }
         surface.damage_buffer(0, 0, width, height);
         surface.commit();
 
+        // The source is suppressed and was copied synchronously into Satellite
+        // memory. It can be released now; the replacement is independent.
+        let source = self
+            .world
+            .get::<&mut ShapedSurface>(entity)
+            .ok()
+            .and_then(|mut s| s.pending_source.take());
         if let Some(src) = source {
             src.release();
         }
@@ -1298,6 +1424,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
                 ShapeMode::Passthrough
             };
             s.presented = custom;
+            s.has_frame = true;
         }
         crate::prov!(
             "present_masked",
@@ -1318,8 +1445,19 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         true
     }
 
-    /// Handle a capture/allocation failure. For an already-presented custom
-    /// shape, keep the last masked frame (never fall back to white padding).
+    fn clear_pending_flags(&mut self, entity: Entity) {
+        if let Ok(mut s) = self.world.get::<&mut ShapedSurface>(entity) {
+            s.pending_client = None;
+            s.pending_commit = false;
+            s.pending_detach = false;
+            s.content_dirty = false;
+            s.shape_dirty = false;
+        }
+    }
+
+    /// Handle a capture/allocation/scale failure with the explicit policy:
+    /// forward a fresh source unmasked; otherwise retain the last valid frame;
+    /// only an explicit clear is used when no frame has ever been presented.
     fn shape_failure(
         &mut self,
         entity: Entity,
@@ -1329,11 +1467,17 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         custom: bool,
         reason: &str,
     ) -> bool {
-        let presented = self
+        let (has_source, has_frame, presented) = self
             .world
             .get::<&ShapedSurface>(entity)
-            .map(|s| s.presented)
-            .unwrap_or(false);
+            .map(|s| {
+                (
+                    s.pending_client.is_some(),
+                    s.has_frame,
+                    s.presented,
+                )
+            })
+            .unwrap_or((false, false, false));
         let sid = self
             .world
             .get::<&WlSurface>(entity)
@@ -1341,24 +1485,47 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             .unwrap_or(0);
         crate::prov!(
             "present_failure",
-            "sid={} custom={} presented={} reason={}",
+            "sid={} custom={} has_source={} has_frame={} presented={} reason={}",
             sid,
             custom,
+            has_source,
+            has_frame,
             presented,
             reason
         );
 
-        if custom {
-            let _ = presented;
-            warn!("shape failure for {:?}: {reason}; presenting transparent", entity);
-            return self.present_clear(entity, surface, width, height);
+        if has_source {
+            warn!(
+                "shape failure for {:?}: {reason}; forwarding unmasked source",
+                entity
+            );
+            return self.fallback_shaped(entity, surface, width, height, reason);
         }
-
-        self.fallback_shaped(entity, surface, width, height, reason)
+        if has_frame {
+            warn!(
+                "shape failure for {:?}: {reason}; retaining last valid presentation",
+                entity
+            );
+            let source = self
+                .world
+                .get::<&mut ShapedSurface>(entity)
+                .ok()
+                .and_then(|mut s| s.pending_source.take());
+            if let Some(src) = source {
+                src.release();
+            }
+            self.clear_pending_flags(entity);
+            return false;
+        }
+        warn!(
+            "shape failure for {:?}: {reason}; no valid frame, presenting explicit clear",
+            entity
+        );
+        self.present_clear(entity, surface, width, height)
     }
 
-    /// Replace the surface with a fully transparent buffer so a stale unmasked
-    /// frame cannot remain visible when masking fails.
+    /// Present an explicitly and fully cleared buffer. Used only when no valid
+    /// frame exists; the entire canvas is initialized, not just one row.
     fn present_clear(
         &mut self,
         entity: Entity,
@@ -1366,18 +1533,31 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         width: i32,
         height: i32,
     ) -> bool {
-        let source = self
-            .world
-            .get::<&mut ShapedSurface>(entity)
-            .ok()
-            .and_then(|mut s| s.pending_source.take());
-        let Some(pool) = self.shape_pool.as_mut() else {
-            if let Some(src) = source {
-                src.release();
+        let frame_len = match shaped_frame_len(width, height) {
+            Ok(len) => len,
+            Err(err) => {
+                warn!("shape clear rejected for {:?}: {err}", entity);
+                return false;
             }
+        };
+        let current_pool_len = match self.shape_pool.as_ref() {
+            Some(pool) => pool.len(),
+            None => {
+                warn!("shape clear: pool unavailable for {:?}", entity);
+                return false;
+            }
+        };
+        if let Err(err) = shaped_pool_target(current_pool_len, frame_len) {
+            warn!("shape clear growth rejected for {:?}: {err}", entity);
+            return false;
+        }
+        let stride = match width.checked_mul(4) {
+            Some(stride) => stride,
+            None => return false,
+        };
+        let Some(pool) = self.shape_pool.as_mut() else {
             return false;
         };
-        let stride = width * 4;
         let (buffer, canvas) = match pool.create_buffer(
             width,
             height,
@@ -1387,22 +1567,28 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             Ok(v) => v,
             Err(e) => {
                 warn!("shape clear allocation failed: {e:?}");
-                if let Some(src) = source {
-                    src.release();
-                }
                 return false;
             }
         };
-        let len = (width as usize * 4).min(canvas.len());
-        canvas[..len].fill(0);
+        if canvas.len() < frame_len {
+            warn!(
+                "shape clear canvas too small: {} < {frame_len}",
+                canvas.len()
+            );
+            return false;
+        }
+        clear_canvas(canvas);
         if buffer.attach_to(surface).is_err() {
-            if let Some(src) = source {
-                src.release();
-            }
+            warn!("shape clear attach failed for {:?}", entity);
             return false;
         }
         surface.damage_buffer(0, 0, width, height);
         surface.commit();
+        let source = self
+            .world
+            .get::<&mut ShapedSurface>(entity)
+            .ok()
+            .and_then(|mut s| s.pending_source.take());
         if let Some(src) = source {
             src.release();
         }
@@ -1420,15 +1606,18 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             s.pending_source = None;
             s.pending_client = None;
             s.pending_commit = false;
+            s.pending_detach = false;
             s.content_dirty = false;
             s.shape_dirty = false;
             s.presented = false;
+            s.has_frame = true;
         }
         true
     }
 
-    /// Forward the pending source buffer unchanged (initial degraded fallback).
-    /// Do not release it: the normal upstream release-forwarding path applies.
+    /// Forward the pending source buffer unchanged through the normal
+    /// passthrough path. The source is not released here; the compositor's
+    /// normal buffer-release lifecycle applies.
     fn fallback_shaped(
         &mut self,
         entity: Entity,
@@ -1447,13 +1636,17 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             surface.damage_buffer(0, 0, width, height);
             surface.commit();
             if let Ok(mut s) = self.world.get::<&mut ShapedSurface>(entity) {
+                // The source is the same buffer now forwarded; do not call
+                // release() on the suppressed resource.
                 s.pending_source = None;
+                s.pending_client = None;
                 s.pending_commit = false;
                 s.pending_detach = false;
                 s.content_dirty = false;
                 s.shape_dirty = false;
                 s.mode = ShapeMode::Passthrough;
                 s.presented = false;
+                s.has_frame = true;
             }
             crate::prov!(
                 "present_passthrough",
@@ -2277,6 +2470,7 @@ mod shape_tests {
         let empty = ShapeState {
             custom: true,
             region: Vec::new(),
+            generation: 0,
         };
         assert!(!default.custom);
         assert!(empty.custom);
@@ -2292,5 +2486,43 @@ mod shape_tests {
         let out = normalize_shape_rects(&[b, a], 10, 10);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].x, 1);
+    }
+
+    #[test]
+    fn frame_len_accepts_uhd_and_dci_4k() {
+        assert_eq!(shaped_frame_len(3840, 2160).unwrap(), 3840 * 2160 * 4);
+        assert_eq!(shaped_frame_len(4096, 2160).unwrap(), 4096 * 2160 * 4);
+    }
+
+    #[test]
+    fn frame_len_rejects_invalid_dimensions() {
+        assert!(shaped_frame_len(0, 100).is_err());
+        assert!(shaped_frame_len(-1, 100).is_err());
+    }
+
+    #[test]
+    fn frame_len_rejects_oversize_and_overflow() {
+        assert!(shaped_frame_len(65535, 65535).is_err());
+        assert!(shaped_frame_len(i32::MAX, i32::MAX).is_err());
+    }
+
+    #[test]
+    fn pool_target_rejects_overflow_and_cap() {
+        assert!(shaped_pool_target(MAX_SHAPED_POOL_BYTES, 4 * 1024 * 1024).is_err());
+        assert!(shaped_pool_target(usize::MAX, 64).is_err());
+    }
+
+    #[test]
+    fn pool_target_accepts_4k_frame() {
+        let target = shaped_pool_target(1 << 20, 4096 * 2160 * 4).unwrap();
+        assert!(target >= 4096 * 2160 * 4);
+        assert!(target <= MAX_SHAPED_POOL_BYTES);
+    }
+
+    #[test]
+    fn clear_canvas_zeroes_every_byte() {
+        let mut canvas = vec![0xAAu8; 4096];
+        clear_canvas(&mut canvas);
+        assert!(canvas.iter().all(|b| *b == 0));
     }
 }
