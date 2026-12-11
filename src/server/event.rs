@@ -345,6 +345,18 @@ impl SurfaceEvents {
             update_surface_viewport(&state.world, state.world.query_one(target).unwrap());
         }
 
+        // Stage 3: shaped surfaces present a replacement buffer instead of the
+        // stored Xwayland attach, including the first configured frame.
+        let shaped = state
+            .world
+            .get::<&x::Window>(target)
+            .ok()
+            .map(|w| *w)
+            .is_some_and(|w| state.window_has_custom_shape(w));
+        if shaped && state.commit_shaped(target) {
+            return;
+        }
+
         let (surface, attach, callback) = state
             .world
             .query_one_mut::<(

@@ -1,4 +1,5 @@
 use super::*;
+use xcb::Xid;
 use hecs::{CommandBuffer, DynamicBundle};
 use log::{debug, error, trace, warn};
 use macros::simple_event_shunt;
@@ -95,27 +96,79 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
         let xdg = role.as_ref().and_then(|role| role.xdg());
         let configured = xdg.is_none_or(|xdg| xdg.configured);
         let client = data.get::<&client::wl_surface::WlSurface>().unwrap();
+        let trace_sid = data
+            .get::<&WlSurface>()
+            .map(|s| s.id().protocol_id())
+            .unwrap_or(0);
+        let trace_xid = data
+            .get::<&x::Window>()
+            .map(|w| w.resource_id())
+            .unwrap_or(0);
 
         let mut cmd = CommandBuffer::new();
+        let mut deferred_shaped_attach: Option<wayland_server::protocol::wl_buffer::WlBuffer> = None;
+        let mut deferred_shaped_client: Option<client::wl_buffer::WlBuffer> = None;
+        let mut deferred_shaped_commit = false;
+        let mut deferred_shaped_record = false;
 
         match request {
             Request::<WlSurface>::Attach { buffer, x, y } => {
+                crate::prov!(
+                    "attach_in",
+                    "sid={} xid=0x{:x} buf={} off={},{} shaped={} configured={}",
+                    trace_sid,
+                    trace_xid,
+                    buffer.as_ref().map(|b| b.id().protocol_id()).unwrap_or(0),
+                    x,
+                    y,
+                    data.get::<&x::Window>()
+                        .map(|w| state.window_has_custom_shape(*w))
+                        .unwrap_or(false),
+                    configured
+                );
                 if buffer.is_none() {
                     trace!("xwayland attached null buffer to {client:?}");
                 }
-                let buffer = buffer.as_ref().map(|b| {
-                    let entity: Entity = b.data().copied().unwrap();
-                    state
-                        .world
-                        .get::<&client::wl_buffer::WlBuffer>(entity)
-                        .unwrap()
-                });
+                let shaped = data
+                    .get::<&x::Window>()
+                    .map(|w| *w)
+                    .is_some_and(|w| state.window_has_custom_shape(w));
 
-                if configured {
-                    client.attach(buffer.as_deref(), x, y);
+                if shaped && buffer.is_some() {
+                    // Suppress the source buffer; it is released after the
+                    // replacement frame is committed.
+                    deferred_shaped_attach = buffer.clone();
+                    deferred_shaped_client = buffer.as_ref().and_then(|b| {
+                        let entity: Entity = b.data().copied()?;
+                        state
+                            .world
+                            .get::<&client::wl_buffer::WlBuffer>(entity)
+                            .ok()
+                            .map(|b| (*b).clone())
+                    });
+                    crate::prov!("attach_decision", "sid={} xid=0x{:x} action=suppressed", trace_sid, trace_xid);
                 } else {
-                    let buffer = buffer.as_deref().cloned();
-                    cmd.insert(*entity, (SurfaceAttach { buffer, x, y },));
+                    let buffer = buffer.as_ref().map(|b| {
+                        let entity: Entity = b.data().copied().unwrap();
+                        state
+                            .world
+                            .get::<&client::wl_buffer::WlBuffer>(entity)
+                            .unwrap()
+                    });
+
+                    if configured {
+                        client.attach(buffer.as_deref(), x, y);
+                    } else {
+                        let buffer = buffer.as_deref().cloned();
+                        cmd.insert(*entity, (SurfaceAttach { buffer, x, y },));
+                    }
+                    crate::prov!(
+                        "attach_decision",
+                        "sid={} xid=0x{:x} action=forwarded configured={}",
+                        trace_sid,
+                        trace_xid,
+                        configured
+                    );
                 }
             }
             Request::<WlSurface>::DamageBuffer {
@@ -137,7 +190,24 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
                 }
             }
             Request::<WlSurface>::Commit => {
-                if configured {
+                crate::prov!(
+                    "commit_in",
+                    "sid={} xid=0x{:x} configured={}",
+                    trace_sid,
+                    trace_xid,
+                    configured
+                );
+                let shaped = data
+                    .get::<&x::Window>()
+                    .map(|w| *w)
+                    .is_some_and(|w| state.window_has_custom_shape(w));
+                if shaped {
+                    if configured {
+                        deferred_shaped_commit = true;
+                    } else {
+                        deferred_shaped_record = true;
+                    }
+                } else if configured {
                     client.commit();
                 }
             }
@@ -180,6 +250,25 @@ impl<S: X11Selection> Dispatch<WlSurface, Entity> for InnerServerState<S> {
         drop(role);
 
         cmd.run_on(&mut state.world);
+
+        if let (Some(source), Some(client)) = (deferred_shaped_attach, deferred_shaped_client) {
+            crate::prov!(
+                "record_attach",
+                "sid={} xid=0x{:x} source_buf={}",
+                trace_sid,
+                trace_xid,
+                source.id().protocol_id()
+            );
+            state.record_shaped_attach(*entity, source, client);
+        }
+        if deferred_shaped_record {
+            crate::prov!("record_commit", "sid={} xid=0x{:x}", trace_sid, trace_xid);
+            state.record_shaped_commit(*entity);
+        }
+        if deferred_shaped_commit {
+            crate::prov!("commit_shaped_call", "sid={} xid=0x{:x}", trace_sid, trace_xid);
+            state.commit_shaped(*entity);
+        }
     }
 }
 
@@ -1578,6 +1667,12 @@ impl<S: X11Selection> Dispatch<XwaylandSurfaceV1, Entity> for InnerServerState<S
                     let win = data.get::<&x::Window>().as_deref().copied().unwrap();
                     state.windows.insert(win, *entity);
                     debug!("associate {surface_id} with {win:?} (serial {serial:?})");
+                    crate::prov!(
+                        "assoc",
+                        "xid=0x{:x} sid={}",
+                        win.resource_id(),
+                        surface_id.protocol_id()
+                    );
                     if data.get::<&WindowData>().unwrap().mapped
                         && state.create_role_window(win, *entity)
                     {

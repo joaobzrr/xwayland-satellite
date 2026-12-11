@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::os::fd::BorrowedFd;
 use std::rc::Rc;
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
-use xcb::{Xid, XidNew, x};
+use xcb::{Xid, XidNew, shape, x};
 use xcb_util_cursor::{Cursor, CursorContext};
 
 // Sometimes we'll get events on windows that have already been destroyed
@@ -124,6 +124,7 @@ impl XState {
                     xcb::Extension::RandR,
                     xcb::Extension::XFixes,
                     xcb::Extension::Res,
+                    xcb::Extension::Shape,
                 ],
                 &[],
             )
@@ -172,6 +173,16 @@ impl XState {
             .unwrap();
         log::info!(
             "xfixes version: {}.{}",
+            reply.major_version(),
+            reply.minor_version()
+        );
+
+        // negotiate X Shape version (visual bounding regions)
+        let reply = connection
+            .wait_for_reply(connection.send_request(&shape::QueryVersion {}))
+            .unwrap();
+        log::info!(
+            "shape version: {}.{}",
             reply.major_version(),
             reply.minor_version()
         );
@@ -251,7 +262,9 @@ impl XState {
     ) -> super::RealServerState {
         let mut c = RealConnection::new(self.connection.clone(), self.atoms.clone());
         c.update_outputs(self.root);
-        server_state.upgrade_connection(c)
+        let mut state = server_state.upgrade_connection(c);
+        state.set_x_connection(self.connection.clone());
+        state
     }
 
     fn set_root_property<P: x::PropEl>(&self, property: x::Atom, r#type: x::Atom, data: &[P]) {
@@ -334,6 +347,102 @@ impl XState {
             .unwrap();
     }
 
+    /// Subscribe to and fetch the initial ShapeBounding state for a window.
+    fn watch_window_shape(&mut self, server_state: &mut super::RealServerState, window: x::Window) {
+        let connection = self.connection.clone();
+        if let Err(e) = connection.send_and_check_request(&shape::SelectInput {
+            destination_window: window,
+            enable: true,
+        }) {
+            debug!("could not select ShapeNotify for {window:?}: {e:?}");
+            return;
+        }
+        self.refresh_window_shape(server_state, window);
+    }
+
+    /// Requery ShapeBounding and store the normalized region. Default (unshaped)
+    /// windows are stored as `custom = false`; an empty custom region is stored
+    /// as `custom = true` with no rectangles.
+    fn refresh_window_shape(&mut self, server_state: &mut super::RealServerState, window: x::Window) {
+        let connection = self.connection.clone();
+        let extents = match connection.wait_for_reply(
+            connection.send_request(&shape::QueryExtents {
+                destination_window: window,
+            }),
+        ) {
+            Ok(reply) => reply,
+            Err(e) => {
+                debug!("shape QueryExtents failed for {window:?}: {e:?}");
+                return;
+            }
+        };
+
+        let custom = extents.bounding_shaped();
+        let mut region = Vec::new();
+        let mut geom_size = None;
+
+        if custom {
+            let geom = match connection.wait_for_reply(connection.send_request(&x::GetGeometry {
+                drawable: x::Drawable::Window(window),
+            })) {
+                Ok(reply) => reply,
+                Err(e) => {
+                    debug!("shape GetGeometry failed for {window:?}: {e:?}");
+                    return;
+                }
+            };
+            geom_size = Some((geom.width(), geom.height()));
+
+            let rects = match connection.wait_for_reply(
+                connection.send_request(&shape::GetRectangles {
+                    window,
+                    source_kind: shape::Sk::Bounding,
+                }),
+            ) {
+                Ok(reply) => reply,
+                Err(e) => {
+                    debug!("shape GetRectangles failed for {window:?}: {e:?}");
+                    return;
+                }
+            };
+
+            region = crate::server::normalize_shape_rects(
+                rects.rectangles(),
+                geom.width(),
+                geom.height(),
+            );
+        }
+
+        // Stage 2 diagnostic: capture the masked frame without changing
+        // presentation.
+        if let Ok(dir) = std::env::var("XWS_SHAPE_DUMP") {
+            let (w, h) = match geom_size {
+                Some(size) => size,
+                None => match connection.wait_for_reply(connection.send_request(&x::GetGeometry {
+                    drawable: x::Drawable::Window(window),
+                })) {
+                    Ok(reply) => (reply.width(), reply.height()),
+                    Err(_) => (0, 0),
+                },
+            };
+            if w > 0 && h > 0 {
+                let dump_region = if custom {
+                    region.clone()
+                } else {
+                    vec![x::Rectangle {
+                        x: 0,
+                        y: 0,
+                        width: w,
+                        height: h,
+                    }]
+                };
+                crate::server::shape::dump_capture(&connection, window, &dump_region, &dir);
+            }
+        }
+
+        server_state.set_window_shape(window, custom, region);
+    }
+
     pub fn handle_events(&mut self, server_state: &mut super::RealServerState) {
         macro_rules! unwrap_or_skip_bad_window_cont {
             ($err:expr) => {
@@ -352,12 +461,23 @@ impl XState {
             match event {
                 xcb::Event::X(x::Event::CreateNotify(e)) => {
                     debug!("new window: {e:?}");
+                    crate::prov!(
+                        "x11_create",
+                        "xid=0x{:x} override={} geom={}x{}+{}+{}",
+                        e.window().resource_id(),
+                        e.override_redirect(),
+                        e.width(),
+                        e.height(),
+                        e.x(),
+                        e.y()
+                    );
                     server_state.new_window(
                         e.window(),
                         e.override_redirect(),
                         (&e).into(),
                         self.get_pid(e.window()),
                     );
+                    self.watch_window_shape(server_state, e.window());
                 }
                 xcb::Event::X(x::Event::ReparentNotify(e)) => {
                     debug!("reparent event: {e:?}");
@@ -385,6 +505,7 @@ impl XState {
                             },
                             self.get_pid(e.window()),
                         );
+                        self.watch_window_shape(server_state, e.window());
                     } else {
                         debug!("destroying window since its parent is no longer root!");
                         server_state.destroy_window(e.window());
@@ -405,6 +526,7 @@ impl XState {
                     );
                 }
                 xcb::Event::X(x::Event::MapNotify(e)) => {
+                    crate::prov!("x11_map", "xid=0x{:x}", e.window().resource_id());
                     unwrap_or_skip_bad_window_cont!(self.connection.send_and_check_request(
                         &x::ChangeWindowAttributes {
                             window: e.window(),
@@ -426,10 +548,24 @@ impl XState {
                     ));
                 }
                 xcb::Event::X(x::Event::ConfigureNotify(e)) => {
+                    let window = e.window();
+                    crate::prov!(
+                        "x11_configure",
+                        "xid=0x{:x} geom={}x{}+{}+{}",
+                        window.resource_id(),
+                        e.width(),
+                        e.height(),
+                        e.x(),
+                        e.y()
+                    );
                     server_state.reconfigure_window(e);
+                    if server_state.window_has_custom_shape(window) {
+                        self.refresh_window_shape(server_state, window);
+                    }
                 }
                 xcb::Event::X(x::Event::UnmapNotify(e)) => {
                     trace!("unmap event: {:?}", e.event());
+                    crate::prov!("x11_unmap", "xid=0x{:x}", e.window().resource_id());
                     server_state.unmap_window(e.window());
                     let active_win = self
                         .connection
@@ -466,7 +602,25 @@ impl XState {
                 }
                 xcb::Event::X(x::Event::DestroyNotify(e)) => {
                     debug!("destroying window {:?}", e.window());
+                    crate::prov!("x11_destroy", "xid=0x{:x}", e.window().resource_id());
                     server_state.destroy_window(e.window());
+                }
+                xcb::Event::Shape(shape::Event::Notify(e)) => {
+                    if e.shape_kind() == shape::Sk::Bounding {
+                        debug!(
+                            "shape notify: window={:?} shaped={}",
+                            e.affected_window(),
+                            e.shaped()
+                        );
+                        crate::prov!(
+                            "shape_notify",
+                            "xid=0x{:x} kind={:?} shaped={}",
+                            e.affected_window().resource_id(),
+                            e.shape_kind(),
+                            e.shaped()
+                        );
+                        self.refresh_window_shape(server_state, e.affected_window());
+                    }
                 }
                 xcb::Event::X(x::Event::PropertyNotify(e)) => {
                     if ignored_windows.contains(&e.window()) {

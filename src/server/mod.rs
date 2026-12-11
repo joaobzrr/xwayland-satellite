@@ -1,4 +1,6 @@
 mod clientside;
+pub(crate) mod shape;
+pub(crate) mod trace;
 mod decoration;
 mod dispatch;
 mod event;
@@ -18,7 +20,10 @@ use log::{debug, error, warn};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::Timespec;
 use smithay_client_toolkit::activation::ActivationState;
+use smithay_client_toolkit::registry::SimpleGlobal;
+use smithay_client_toolkit::shm::slot::SlotPool;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::ops::{Deref, DerefMut};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
@@ -65,6 +70,7 @@ use wayland_protocols::{
     xwayland::shell::v1::server::xwayland_shell_v1::XwaylandShellV1,
 };
 use wayland_server::protocol::wl_seat::WlSeat;
+use wayland_server::protocol::wl_buffer::WlBuffer as ServerBuffer;
 use wayland_server::{
     Client, DisplayHandle, Resource, WEnum,
     backend::GlobalId,
@@ -126,12 +132,80 @@ struct WindowOutputOffset {
     y: i32,
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+enum ShapeMode {
+    #[default]
+    Passthrough,
+    Shaped,
+}
+
+/// Per-surface buffer-replacement state (Stage 3 slice 1).
+#[derive(Debug, Default)]
+struct ShapedSurface {
+    mode: ShapeMode,
+    pending_source: Option<ServerBuffer>,
+    pending_client: Option<client::wl_buffer::WlBuffer>,
+    pending_commit: bool,
+    pending_detach: bool,
+    content_dirty: bool,
+    shape_dirty: bool,
+    presented: bool,
+}
+
+/// Normalized X11 ShapeBounding state for a window.
+///
+/// `custom = false` is the default rectangular window.
+/// `custom = true` with an empty `region` is a deliberately empty visual shape.
+#[derive(Debug, Default)]
+struct ShapeState {
+    custom: bool,
+    region: Vec<x::Rectangle>,
+    generation: u64,
+}
+
+impl ShapeState {
+    fn matches(&self, custom: bool, region: &[x::Rectangle]) -> bool {
+        if self.custom != custom || self.region.len() != region.len() {
+            return false;
+        }
+        self.region.iter().zip(region).all(|(a, b)| {
+            a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height
+        })
+    }
+}
+
+/// Clip client ShapeBounding rectangles to the window rectangle and normalize
+/// the list (drop empty rectangles, deterministic order).
+pub fn normalize_shape_rects(rects: &[x::Rectangle], width: u16, height: u16) -> Vec<x::Rectangle> {
+    let w = i32::from(width);
+    let h = i32::from(height);
+    let mut out = Vec::new();
+    for r in rects {
+        let x1 = i32::from(r.x).max(0);
+        let y1 = i32::from(r.y).max(0);
+        let x2 = (i32::from(r.x) + i32::from(r.width)).min(w);
+        let y2 = (i32::from(r.y) + i32::from(r.height)).min(h);
+        if x2 > x1 && y2 > y1 {
+            out.push(x::Rectangle {
+                x: x1 as i16,
+                y: y1 as i16,
+                width: (x2 - x1) as u16,
+                height: (y2 - y1) as u16,
+            });
+        }
+    }
+    out.sort_by_key(|r| (r.y, r.x, r.height, r.width));
+    out.dedup_by(|a, b| a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height);
+    out
+}
+
 #[derive(Debug)]
 struct WindowData {
     mapped: bool,
     attrs: WindowAttributes,
     output_offset: WindowOutputOffset,
     activation_token: Option<String>,
+    shape: ShapeState,
 }
 
 impl WindowData {
@@ -146,6 +220,7 @@ impl WindowData {
             },
             output_offset: WindowOutputOffset::default(),
             activation_token,
+            shape: ShapeState::default(),
         }
     }
 
@@ -491,6 +566,8 @@ pub struct InnerServerState<S: X11Selection> {
     updated_outputs: Vec<Entity>,
     new_scale: Option<f64>,
     current_scale: f64,
+    x_connection: Option<Rc<xcb::Connection>>,
+    shape_pool: Option<SlotPool>,
 }
 
 impl<S: X11Selection> ServerState<NoConnection<S>> {
@@ -529,6 +606,9 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
         let shm = global_list
             .bind::<client::wl_shm::WlShm, _, _>(&qh, 1..=1, ())
             .expect("Could not bind wl_shm");
+        let shape_pool = SlotPool::new(1 << 20, &SimpleGlobal::from_bound(shm.clone()))
+            .inspect_err(|e| warn!("could not create shape slot pool: {e:?}"))
+            .ok();
 
         let viewporter = global_list
             .bind::<WpViewporter, _, _>(&qh, 1..=1, ())
@@ -602,6 +682,8 @@ impl<S: X11Selection> ServerState<NoConnection<S>> {
             current_scale: 1.0,
             decoration_manager,
             world,
+            x_connection: None,
+            shape_pool,
         };
         Self {
             inner,
@@ -911,6 +993,491 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             .unwrap()
             .attrs
             .override_redirect = override_redirect;
+    }
+
+    fn surface_id_for_window(&self, window: x::Window) -> u64 {
+        self.windows
+            .get(&window)
+            .and_then(|id| {
+                self.world
+                    .get::<&WlSurface>(*id)
+                    .ok()
+                    .map(|s| u64::from(s.id().protocol_id()))
+            })
+            .unwrap_or(0)
+    }
+
+    /// Store the normalized ShapeBounding state for a window.
+    pub fn set_window_shape(
+        &mut self,
+        window: x::Window,
+        custom: bool,
+        region: Vec<x::Rectangle>,
+    ) {
+        let Some(id) = self.windows.get(&window).copied() else {
+            return;
+        };
+        let Ok(mut data) = self.world.get::<&mut WindowData>(id) else {
+            return;
+        };
+        if data.shape.matches(custom, &region) {
+            return;
+        }
+        let sid = self.surface_id_for_window(window);
+        let generation = data.shape.generation + 1;
+        log::info!(
+            "shape state: window={:?} custom={} rects={}",
+            window,
+            custom,
+            region.len()
+        );
+        crate::prov!(
+            "shape_state",
+            "xid=0x{:x} sid={} custom={} rects={} gen={}",
+            xcb::Xid::resource_id(&window),
+            sid,
+            custom,
+            region.len(),
+            generation
+        );
+        data.shape = ShapeState {
+            custom,
+            region,
+            generation,
+        };
+        drop(data);
+        // Shape changes must refresh independently of content damage. Removal
+        // transitions are handled in the next slice; only custom shapes present
+        // a replacement buffer for now.
+        if let Ok(mut s) = self.world.get::<&mut ShapedSurface>(id) {
+            s.shape_dirty = true;
+        } else {
+            self.world
+                .insert_one(
+                    id,
+                    ShapedSurface {
+                        shape_dirty: true,
+                        ..Default::default()
+                    },
+                )
+                .ok();
+        }
+        self.commit_shaped(id);
+    }
+
+    pub fn set_x_connection(&mut self, connection: Rc<xcb::Connection>) {
+        self.x_connection = Some(connection);
+    }
+
+    /// Record an incoming Xwayland buffer for a shaped surface. The buffer is
+    /// not forwarded upstream; it is released after the replacement frame.
+    pub(crate) fn record_shaped_attach(
+        &mut self,
+        entity: Entity,
+        source: ServerBuffer,
+        client: client::wl_buffer::WlBuffer,
+    ) {
+        if let Ok(mut data) = self.world.get::<&mut ShapedSurface>(entity) {
+            data.mode = ShapeMode::Shaped;
+            data.pending_source = Some(source);
+            data.pending_client = Some(client);
+            data.content_dirty = true;
+            return;
+        }
+        self.world
+            .insert_one(
+                entity,
+                ShapedSurface {
+                    mode: ShapeMode::Shaped,
+                    pending_source: Some(source),
+                    pending_client: Some(client),
+                    content_dirty: true,
+                    ..Default::default()
+                },
+            )
+            .ok();
+    }
+
+    pub(crate) fn record_shaped_commit(&mut self, entity: Entity) {
+        if let Ok(mut data) = self.world.get::<&mut ShapedSurface>(entity) {
+            data.pending_commit = true;
+        }
+    }
+
+    /// Present a masked replacement buffer (or an unmasked snapshot after shape
+    /// removal) and release the source buffer.
+    pub(crate) fn commit_shaped(&mut self, entity: Entity) -> bool {
+        let (window, surface, custom, region, width, height, scale) = {
+            let Ok(data) = self.world.entity(entity) else {
+                return false;
+            };
+            let Some(window) = data.get::<&x::Window>().map(|w| *w) else {
+                return false;
+            };
+            let Some(surface) = data.get::<&client::wl_surface::WlSurface>().map(|s| (*s).clone()) else {
+                return false;
+            };
+            let Some(wd) = data.get::<&WindowData>() else {
+                return false;
+            };
+            let scale = data.get::<&SurfaceScaleFactor>().map(|s| s.0).unwrap_or(1.0);
+            (
+                window,
+                surface,
+                wd.shape.custom,
+                wd.shape.region.clone(),
+                wd.attrs.dims.width as i32,
+                wd.attrs.dims.height as i32,
+                scale,
+            )
+        };
+        if width <= 0 || height <= 0 {
+            return false;
+        }
+
+        let has_pending = self
+            .world
+            .get::<&ShapedSurface>(entity)
+            .map(|s| {
+                s.pending_source.is_some()
+                    || s.pending_commit
+                    || s.content_dirty
+                    || s.shape_dirty
+            })
+            .unwrap_or(false);
+        if !has_pending {
+            return false;
+        }
+
+        // Never attach before the xdg surface has acked its initial configure.
+        let configured = self
+            .world
+            .get::<&SurfaceRole>(entity)
+            .ok()
+            .and_then(|role| role.xdg().map(|x| x.configured))
+            .unwrap_or(false);
+        if !configured {
+            return false;
+        }
+
+        let shape_gen = self
+            .world
+            .get::<&WindowData>(entity)
+            .map(|w| w.shape.generation)
+            .unwrap_or(0);
+        crate::prov!(
+            "present_start",
+            "xid=0x{:x} sid={} custom={} gen={} {}x{} scale={:.3}",
+            xcb::Xid::resource_id(&window),
+            self.surface_id_for_window(window),
+            custom,
+            shape_gen,
+            width,
+            height,
+            scale
+        );
+
+        // First core version: scale 1 only.
+        if (scale - 1.0).abs() > f64::EPSILON {
+            return self.shape_failure(entity, &surface, width, height, custom, "scale != 1");
+        }
+
+        let capture_region = if custom {
+            region
+        } else {
+            vec![x::Rectangle {
+                x: 0,
+                y: 0,
+                width: width as u16,
+                height: height as u16,
+            }]
+        };
+
+        let frame = self
+            .x_connection
+            .as_ref()
+            .ok_or_else(|| "no X connection".to_string())
+            .and_then(|conn| shape::capture_masked(conn, window, &capture_region));
+
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(err) => {
+                warn!("shape capture failed for {window:?}: {err}");
+                return self.shape_failure(entity, &surface, width, height, custom, &err);
+            }
+        };
+        crate::prov!(
+            "capture_ok",
+            "xid=0x{:x} sid={} gen={} src_digest=0x{:016x} masked_digest=0x{:016x} samples=0x{:08x},0x{:08x},0x{:08x}",
+            xcb::Xid::resource_id(&window),
+            self.surface_id_for_window(window),
+            shape_gen,
+            frame.source_digest,
+            frame.masked_digest,
+            crate::server::trace::sample_bgra(&frame.bytes, frame.width, frame.height, 0, 0),
+            crate::server::trace::sample_bgra(&frame.bytes, frame.width, frame.height, frame.width / 2, frame.height / 2),
+            crate::server::trace::sample_bgra(&frame.bytes, frame.width, frame.height, frame.width.saturating_sub(1), frame.height.saturating_sub(1))
+        );
+        if frame.width != width as u16 || frame.height != height as u16 {
+            let reason = format!(
+                "pixmap {}x{} != window {}x{}",
+                frame.width, frame.height, width, height
+            );
+            warn!("shape capture geometry mismatch for {window:?}: {reason}");
+            return self.shape_failure(entity, &surface, width, height, custom, &reason);
+        }
+
+        // Take the pending source before borrowing the pool.
+        let source = self
+            .world
+            .get::<&mut ShapedSurface>(entity)
+            .ok()
+            .and_then(|mut s| s.pending_source.take());
+
+        let Some(pool) = self.shape_pool.as_mut() else {
+            warn!("shape pool unavailable for {window:?}");
+            if let Some(src) = source {
+                src.release();
+            }
+            return false;
+        };
+        let stride = width * 4;
+        let (buffer, canvas) = match pool.create_buffer(
+            width,
+            height,
+            stride,
+            client::wl_shm::Format::Argb8888,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                warn!("shape buffer allocation failed for {window:?}: {e:?}");
+                if let Some(src) = source {
+                    src.release();
+                }
+                return self.shape_failure(entity, &surface, width, height, custom, "buffer allocation");
+            }
+        };
+        // SlotPool may return a canvas larger than the requested buffer; only
+        // the buffer's width/height/stride define what the compositor reads.
+        if canvas.len() < frame.bytes.len() {
+            warn!(
+                "shape buffer too small for {window:?}: canvas {} bytes, frame {} bytes",
+                canvas.len(),
+                frame.bytes.len()
+            );
+            if let Some(src) = source {
+                src.release();
+            }
+            return self.shape_failure(entity, &surface, width, height, custom, "buffer too small");
+        }
+        canvas[..frame.bytes.len()].copy_from_slice(&frame.bytes);
+
+        if buffer.attach_to(&surface).is_err() {
+            warn!("shape buffer attach failed for {window:?}");
+            if let Some(src) = source {
+                src.release();
+            }
+            return false;
+        }
+        surface.damage_buffer(0, 0, width, height);
+        surface.commit();
+
+        if let Some(src) = source {
+            src.release();
+        }
+        if let Ok(mut s) = self.world.get::<&mut ShapedSurface>(entity) {
+            s.pending_source = None;
+            s.pending_client = None;
+            s.pending_commit = false;
+            s.pending_detach = false;
+            s.content_dirty = false;
+            s.shape_dirty = false;
+            s.mode = if custom {
+                ShapeMode::Shaped
+            } else {
+                ShapeMode::Passthrough
+            };
+            s.presented = custom;
+        }
+        crate::prov!(
+            "present_masked",
+            "xid=0x{:x} sid={} gen={} buf={} {}x{} digest=0x{:016x}",
+            xcb::Xid::resource_id(&window),
+            self.surface_id_for_window(window),
+            shape_gen,
+            buffer.wl_buffer().id().protocol_id(),
+            width,
+            height,
+            frame.masked_digest
+        );
+        log::info!(
+            "shape presentation: window={window:?} {width}x{height} masked={} source_released={}",
+            custom,
+            true
+        );
+        true
+    }
+
+    /// Handle a capture/allocation failure. For an already-presented custom
+    /// shape, keep the last masked frame (never fall back to white padding).
+    fn shape_failure(
+        &mut self,
+        entity: Entity,
+        surface: &client::wl_surface::WlSurface,
+        width: i32,
+        height: i32,
+        custom: bool,
+        reason: &str,
+    ) -> bool {
+        let presented = self
+            .world
+            .get::<&ShapedSurface>(entity)
+            .map(|s| s.presented)
+            .unwrap_or(false);
+        let sid = self
+            .world
+            .get::<&WlSurface>(entity)
+            .map(|s| s.id().protocol_id())
+            .unwrap_or(0);
+        crate::prov!(
+            "present_failure",
+            "sid={} custom={} presented={} reason={}",
+            sid,
+            custom,
+            presented,
+            reason
+        );
+
+        if custom {
+            let _ = presented;
+            warn!("shape failure for {:?}: {reason}; presenting transparent", entity);
+            return self.present_clear(entity, surface, width, height);
+        }
+
+        self.fallback_shaped(entity, surface, width, height, reason)
+    }
+
+    /// Replace the surface with a fully transparent buffer so a stale unmasked
+    /// frame cannot remain visible when masking fails.
+    fn present_clear(
+        &mut self,
+        entity: Entity,
+        surface: &client::wl_surface::WlSurface,
+        width: i32,
+        height: i32,
+    ) -> bool {
+        let source = self
+            .world
+            .get::<&mut ShapedSurface>(entity)
+            .ok()
+            .and_then(|mut s| s.pending_source.take());
+        let Some(pool) = self.shape_pool.as_mut() else {
+            if let Some(src) = source {
+                src.release();
+            }
+            return false;
+        };
+        let stride = width * 4;
+        let (buffer, canvas) = match pool.create_buffer(
+            width,
+            height,
+            stride,
+            client::wl_shm::Format::Argb8888,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                warn!("shape clear allocation failed: {e:?}");
+                if let Some(src) = source {
+                    src.release();
+                }
+                return false;
+            }
+        };
+        let len = (width as usize * 4).min(canvas.len());
+        canvas[..len].fill(0);
+        if buffer.attach_to(surface).is_err() {
+            if let Some(src) = source {
+                src.release();
+            }
+            return false;
+        }
+        surface.damage_buffer(0, 0, width, height);
+        surface.commit();
+        if let Some(src) = source {
+            src.release();
+        }
+        crate::prov!(
+            "present_clear",
+            "sid={} {}x{}",
+            self.world
+                .get::<&WlSurface>(entity)
+                .map(|s| s.id().protocol_id())
+                .unwrap_or(0),
+            width,
+            height
+        );
+        if let Ok(mut s) = self.world.get::<&mut ShapedSurface>(entity) {
+            s.pending_source = None;
+            s.pending_client = None;
+            s.pending_commit = false;
+            s.content_dirty = false;
+            s.shape_dirty = false;
+            s.presented = false;
+        }
+        true
+    }
+
+    /// Forward the pending source buffer unchanged (initial degraded fallback).
+    /// Do not release it: the normal upstream release-forwarding path applies.
+    fn fallback_shaped(
+        &mut self,
+        entity: Entity,
+        surface: &client::wl_surface::WlSurface,
+        width: i32,
+        height: i32,
+        reason: &str,
+    ) -> bool {
+        let client_buffer = self
+            .world
+            .get::<&mut ShapedSurface>(entity)
+            .ok()
+            .and_then(|mut s| s.pending_client.take());
+        if let Some(buffer) = client_buffer {
+            surface.attach(Some(&buffer), 0, 0);
+            surface.damage_buffer(0, 0, width, height);
+            surface.commit();
+            if let Ok(mut s) = self.world.get::<&mut ShapedSurface>(entity) {
+                s.pending_source = None;
+                s.pending_commit = false;
+                s.pending_detach = false;
+                s.content_dirty = false;
+                s.shape_dirty = false;
+                s.mode = ShapeMode::Passthrough;
+                s.presented = false;
+            }
+            crate::prov!(
+                "present_passthrough",
+                "sid={} {}x{} reason={}",
+                self.world
+                    .get::<&WlSurface>(entity)
+                    .map(|s| s.id().protocol_id())
+                    .unwrap_or(0),
+                width,
+                height,
+                reason
+            );
+            warn!("shape fallback (passthrough) for {:?}: {reason}", entity);
+            return true;
+        }
+        warn!("shape fallback without a source buffer for {:?}: {reason}", entity);
+        false
+    }
+
+    pub fn window_has_custom_shape(&self, window: x::Window) -> bool {
+        self.windows
+            .get(&window)
+            .and_then(|id| self.world.get::<&WindowData>(*id).ok())
+            .is_some_and(|data| data.shape.custom)
     }
 
     pub fn set_window_role(&mut self, window: x::Window, role: WindowRole) {
@@ -1674,4 +2241,56 @@ pub struct PendingSurfaceState {
     pub y: i32,
     pub width: i32,
     pub height: i32,
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use super::*;
+
+    fn rect(x: i16, y: i16, width: u16, height: u16) -> x::Rectangle {
+        x::Rectangle { x, y, width, height }
+    }
+
+    #[test]
+    fn normalize_clips_to_window() {
+        let out = normalize_shape_rects(&[rect(-10, -5, 30, 20)], 10, 10);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].x, out[0].y, out[0].width, out[0].height), (0, 0, 10, 10));
+    }
+
+    #[test]
+    fn normalize_keeps_inner_region() {
+        let out = normalize_shape_rects(&[rect(2, 3, 4, 5)], 20, 20);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].x, out[0].y, out[0].width, out[0].height), (2, 3, 4, 5));
+    }
+
+    #[test]
+    fn normalize_drops_out_of_bounds() {
+        let out = normalize_shape_rects(&[rect(30, 30, 5, 5)], 20, 20);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn empty_custom_is_not_default() {
+        let default = ShapeState::default();
+        let empty = ShapeState {
+            custom: true,
+            region: Vec::new(),
+        };
+        assert!(!default.custom);
+        assert!(empty.custom);
+        assert!(empty.region.is_empty());
+        assert!(!default.matches(true, &[]));
+        assert!(empty.matches(true, &[]));
+    }
+
+    #[test]
+    fn normalize_is_ordered_and_deduplicated() {
+        let a = rect(1, 1, 2, 2);
+        let b = rect(1, 1, 2, 2);
+        let out = normalize_shape_rects(&[b, a], 10, 10);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].x, 1);
+    }
 }
