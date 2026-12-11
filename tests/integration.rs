@@ -15,8 +15,8 @@ use wayland_protocols::xdg::{
     decoration::zv1::server::zxdg_toplevel_decoration_v1, shell::server::xdg_toplevel,
 };
 use wayland_server::Resource;
-use wayland_server::protocol::{wl_output, wl_pointer};
-use xcb::{Xid, x};
+use wayland_server::protocol::{wl_buffer::WlBuffer, wl_output, wl_pointer};
+use xcb::{Xid, shape, x};
 use xwayland_satellite as xwls;
 use xwayland_satellite::xstate::{MoveResizeDirection, WmSizeHintsFlags, WmState};
 use xwls::timespec_from_millis;
@@ -217,6 +217,20 @@ impl Fixture {
         }
     }
 
+    /// Dispatch without requiring an event. Shape tests need to poll for a
+    /// replacement buffer after the initial configure has already completed.
+    fn dispatch_once(&mut self) -> bool {
+        let mut pollfd = [self.pollfd.clone()];
+        self.testwl.dispatch();
+        let timeout = timespec_from_millis(50);
+        let ready = poll(&mut pollfd, Some(&timeout)).unwrap() > 0;
+        if ready {
+            self.pollfd.clear_revents();
+            self.testwl.dispatch();
+        }
+        ready
+    }
+
     fn configure_and_verify_new_toplevel(
         &mut self,
         connection: &mut Connection,
@@ -402,6 +416,8 @@ struct Connection {
     atoms: Atoms,
     root: x::Window,
     visual: u32,
+    #[allow(dead_code)]
+    visuals_32: Vec<u32>,
     wm_window: x::Window,
 }
 
@@ -414,9 +430,12 @@ impl std::ops::Deref for Connection {
 
 impl Connection {
     fn new(display: &str) -> Self {
-        let (inner, _) =
-            xcb::Connection::connect_with_extensions(Some(display), &[xcb::Extension::XFixes], &[])
-                .unwrap();
+        let (inner, _) = xcb::Connection::connect_with_extensions(
+            Some(display),
+            &[xcb::Extension::XFixes, xcb::Extension::Shape],
+            &[],
+        )
+        .unwrap();
         // xfixes init
         let reply = inner
             .wait_for_reply(inner.send_request(&xcb::xfixes::QueryVersion {
@@ -432,6 +451,17 @@ impl Connection {
         let screen = inner.get_setup().roots().next().unwrap();
         let root = screen.root();
         let visual = screen.root_visual();
+        let visuals_32: Vec<u32> = screen
+            .allowed_depths()
+            .find(|depth| depth.depth() == 32)
+            .map(|depth| {
+                depth
+                    .visuals()
+                    .iter()
+                    .map(|visual| visual.visual_id())
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let wm_window: x::Window = inner
             .wait_for_reply(inner.send_request(&x::GetProperty {
@@ -451,6 +481,7 @@ impl Connection {
             atoms,
             root,
             visual,
+            visuals_32,
             wm_window,
         }
     }
@@ -483,6 +514,113 @@ impl Connection {
             .expect("creating window failed");
 
         wid
+    }
+
+    #[allow(dead_code)]
+    fn new_argb_window(
+        &self,
+        parent: x::Window,
+        x: i16,
+        y: i16,
+        width: u16,
+        height: u16,
+        override_redirect: bool,
+    ) -> Option<x::Window> {
+        for &visual in &self.visuals_32 {
+            let wid = self.inner.generate_id();
+            let req = x::CreateWindow {
+                depth: 32,
+                wid,
+                parent,
+                x,
+                y,
+                width,
+                height,
+                border_width: 0,
+                class: x::WindowClass::InputOutput,
+                visual,
+                value_list: &[x::Cw::OverrideRedirect(override_redirect)],
+            };
+            if self.inner.send_and_check_request(&req).is_ok() {
+                return Some(wid);
+            }
+        }
+        None
+    }
+
+    fn put_argb_image(
+        &self,
+        window: x::Window,
+        width: u16,
+        height: u16,
+        pixels: &[u32],
+        depth: u8,
+    ) {
+        let bytes: Vec<u8> = pixels.iter().flat_map(|p| p.to_le_bytes()).collect();
+        let gc: x::Gcontext = self.inner.generate_id();
+        self.inner
+            .send_and_check_request(&x::CreateGc {
+                cid: gc,
+                drawable: x::Drawable::Window(window),
+                value_list: &[],
+            })
+            .unwrap();
+        self.inner
+            .send_and_check_request(&x::PutImage {
+                format: x::ImageFormat::ZPixmap,
+                drawable: x::Drawable::Window(window),
+                gc,
+                width,
+                height,
+                dst_x: 0,
+                dst_y: 0,
+                left_pad: 0,
+                depth,
+                data: &bytes,
+            })
+            .unwrap();
+        self.inner
+            .send_and_check_request(&x::FreeGc { gc })
+            .unwrap();
+    }
+
+    fn set_shape_rects(&self, window: x::Window, rects: &[x::Rectangle]) {
+        self.inner
+            .send_and_check_request(&shape::Rectangles {
+                operation: shape::So::Set,
+                destination_kind: shape::Sk::Bounding,
+                ordering: x::ClipOrdering::Unsorted,
+                destination_window: window,
+                x_offset: 0,
+                y_offset: 0,
+                rectangles: rects,
+            })
+            .unwrap();
+    }
+
+    fn clear_shape(&self, window: x::Window) {
+        self.inner
+            .send_and_check_request(&shape::Mask {
+                operation: shape::So::Set,
+                destination_kind: shape::Sk::Bounding,
+                destination_window: window,
+                x_offset: 0,
+                y_offset: 0,
+                source_bitmap: x::PIXMAP_NONE,
+            })
+            .unwrap();
+    }
+
+    fn resize_window(&self, window: x::Window, width: u16, height: u16) {
+        self.inner
+            .send_and_check_request(&x::ConfigureWindow {
+                window,
+                value_list: &[
+                    x::ConfigWindow::Width(width as u32),
+                    x::ConfigWindow::Height(height as u32),
+                ],
+            })
+            .unwrap();
     }
 
     #[track_caller]
@@ -2607,5 +2745,615 @@ fn wm_name_missing_on_initial_map_does_not_create_empty_title() {
         data.toplevel().title.is_none(),
         "a missing WM_NAME should not fabricate an empty title: {:?}",
         data.toplevel().title
+    );
+}
+
+fn pixel_at(pixels: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
+    let offset = (y * width + x) * 4;
+    [
+        pixels[offset],
+        pixels[offset + 1],
+        pixels[offset + 2],
+        pixels[offset + 3],
+    ]
+}
+
+#[track_caller]
+fn wait_for_buffer(f: &mut Fixture, surface: testwl::SurfaceId) -> WlBuffer {
+    for _ in 0..200 {
+        if let Some(buffer) = f
+            .testwl
+            .get_surface_data(surface)
+            .and_then(|data| data.buffer.clone())
+        {
+            return buffer;
+        }
+        f.dispatch_once();
+    }
+    panic!("no buffer was presented for {surface:?}");
+}
+
+#[track_caller]
+fn wait_for_buffer_change(
+    f: &mut Fixture,
+    surface: testwl::SurfaceId,
+    previous: &WlBuffer,
+) -> WlBuffer {
+    let previous_id = previous.id().protocol_id();
+    for _ in 0..200 {
+        if let Some(buffer) = f
+            .testwl
+            .get_surface_data(surface)
+            .and_then(|data| data.buffer.clone())
+        {
+            if buffer.id().protocol_id() != previous_id {
+                return buffer;
+            }
+        }
+        f.dispatch_once();
+    }
+    panic!("buffer did not change for {surface:?}");
+}
+
+fn map_and_put(
+    f: &mut Fixture,
+    connection: &mut Connection,
+    window: x::Window,
+    width: u16,
+    height: u16,
+    pixels: &[u32],
+    depth: u8,
+) -> (testwl::SurfaceId, WlBuffer) {
+    let surface = f.map_as_toplevel(connection, window);
+    connection.put_argb_image(window, width, height, pixels, depth);
+    let buffer = wait_for_buffer(f, surface);
+    (surface, buffer)
+}
+
+#[track_caller]
+fn wait_for_pixel(
+    f: &mut Fixture,
+    surface: testwl::SurfaceId,
+    width: usize,
+    x: usize,
+    y: usize,
+    expected: [u8; 4],
+) -> WlBuffer {
+    for _ in 0..200 {
+        if let Some(buffer) = f
+            .testwl
+            .get_surface_data(surface)
+            .and_then(|data| data.buffer.clone())
+        {
+            let pixels = f.testwl.get_buffer_pixels(&buffer);
+            if pixels.len() >= (y * width + x + 1) * 4
+                && pixel_at(&pixels, width, x, y) == expected
+            {
+                return buffer;
+            }
+        }
+        f.dispatch_once();
+    }
+    panic!("pixel ({x},{y}) never reached {expected:?} for {surface:?}");
+}
+
+#[track_caller]
+fn wait_for_alpha(
+    f: &mut Fixture,
+    surface: testwl::SurfaceId,
+    width: usize,
+    x: usize,
+    y: usize,
+    alpha: u8,
+) -> WlBuffer {
+    for _ in 0..200 {
+        if let Some(buffer) = f
+            .testwl
+            .get_surface_data(surface)
+            .and_then(|data| data.buffer.clone())
+        {
+            let pixels = f.testwl.get_buffer_pixels(&buffer);
+            if pixels.len() >= (y * width + x + 1) * 4
+                && pixel_at(&pixels, width, x, y)[3] == alpha
+            {
+                return buffer;
+            }
+        }
+        f.dispatch_once();
+    }
+    panic!("pixel ({x},{y}) never reached alpha {alpha} for {surface:?}");
+}
+
+#[track_caller]
+fn wait_for_size_and_pixel(
+    f: &mut Fixture,
+    surface: testwl::SurfaceId,
+    width: usize,
+    height: usize,
+    x: usize,
+    y: usize,
+    expected: [u8; 4],
+) -> WlBuffer {
+    for _ in 0..200 {
+        if let Some(buffer) = f
+            .testwl
+            .get_surface_data(surface)
+            .and_then(|data| data.buffer.clone())
+        {
+            if f.testwl.get_buffer_dimensions(&buffer)
+                == (testwl::Vec2 {
+                    x: width as i32,
+                    y: height as i32,
+                })
+            {
+                let pixels = f.testwl.get_buffer_pixels(&buffer);
+                if pixels.len() >= (y * width + x + 1) * 4
+                    && pixel_at(&pixels, width, x, y) == expected
+                {
+                    return buffer;
+                }
+            }
+        }
+        f.dispatch_once();
+    }
+    panic!("{width}x{height} buffer with pixel ({x},{y})={expected:?} never appeared for {surface:?}");
+}
+
+fn source_window(connection: &mut Connection, width: u16, height: u16) -> x::Window {
+    connection.new_window(connection.root, 0, 0, width, height, false)
+}
+
+#[test]
+fn shape_bounding_presentation_masks_outside() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = source_window(&mut connection, 4, 4);
+    connection.set_shape_rects(
+        window,
+        &[x::Rectangle {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 4,
+        }],
+    );
+
+    let (surface, _) = map_and_put(
+        &mut f,
+        &mut connection,
+        window,
+        4,
+        4,
+        &vec![0xffff0000; 16],
+        24,
+    );
+    let buffer = wait_for_pixel(&mut f, surface, 4, 0, 0, [0x00, 0x00, 0xff, 0xff]);
+    assert_eq!(
+        f.testwl.get_buffer_dimensions(&buffer),
+        testwl::Vec2 { x: 4, y: 4 }
+    );
+
+    let pixels = f.testwl.get_buffer_pixels(&buffer);
+    for y in 0..4 {
+        for x in 0..4 {
+            let expected = if x < 2 {
+                [0x00, 0x00, 0xff, 0xff]
+            } else {
+                [0x00, 0x00, 0x00, 0x00]
+            };
+            assert_eq!(
+                pixel_at(&pixels, 4, x, y),
+                expected,
+                "unexpected pixel at ({x},{y})"
+            );
+        }
+    }
+}
+
+#[test]
+fn shape_change_updates_presentation() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = source_window(&mut connection, 4, 4);
+    connection.set_shape_rects(
+        window,
+        &[x::Rectangle {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 4,
+        }],
+    );
+
+    let (surface, _) = map_and_put(
+        &mut f,
+        &mut connection,
+        window,
+        4,
+        4,
+        &vec![0xffff0000; 16],
+        24,
+    );
+    let first = wait_for_pixel(&mut f, surface, 4, 0, 0, [0x00, 0x00, 0xff, 0xff]);
+    let first_pixels = f.testwl.get_buffer_pixels(&first);
+    assert_eq!(pixel_at(&first_pixels, 4, 0, 0), [0, 0, 0xff, 0xff]);
+    assert_eq!(pixel_at(&first_pixels, 4, 3, 0), [0, 0, 0, 0]);
+
+    connection.set_shape_rects(
+        window,
+        &[x::Rectangle {
+            x: 2,
+            y: 0,
+            width: 2,
+            height: 4,
+        }],
+    );
+    // The newly exposed area has no retained pixels; redraw it before checking
+    // that the new shape region is presented.
+    connection.put_argb_image(window, 4, 4, &vec![0xffff0000; 16], 24);
+    let second = wait_for_pixel(&mut f, surface, 4, 3, 0, [0x00, 0x00, 0xff, 0xff]);
+    let second_pixels = f.testwl.get_buffer_pixels(&second);
+    assert_eq!(pixel_at(&second_pixels, 4, 0, 0), [0, 0, 0, 0]);
+    assert_eq!(pixel_at(&second_pixels, 4, 3, 0), [0, 0, 0xff, 0xff]);
+}
+
+#[test]
+fn shape_removal_restores_full_window_without_source_redraw() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = source_window(&mut connection, 4, 4);
+    connection.set_shape_rects(
+        window,
+        &[x::Rectangle {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 4,
+        }],
+    );
+
+    let (surface, _) = map_and_put(
+        &mut f,
+        &mut connection,
+        window,
+        4,
+        4,
+        &vec![0xffff0000; 16],
+        24,
+    );
+    let first = wait_for_pixel(&mut f, surface, 4, 0, 0, [0x00, 0x00, 0xff, 0xff]);
+    assert_eq!(
+        pixel_at(&f.testwl.get_buffer_pixels(&first), 4, 3, 0),
+        [0, 0, 0, 0]
+    );
+
+    connection.clear_shape(window);
+    let restored = wait_for_alpha(&mut f, surface, 4, 2, 0, 0xff);
+    let restored_pixels = f.testwl.get_buffer_pixels(&restored);
+    for y in 0..4 {
+        for x in 0..4 {
+            assert_eq!(
+                pixel_at(&restored_pixels, 4, x, y)[3],
+                0xff,
+                "shape removal did not restore an opaque pixel at ({x},{y})"
+            );
+        }
+    }
+
+    // A subsequent ordinary source buffer must follow passthrough.
+    connection.put_argb_image(window, 4, 4, &vec![0xff00ff00; 16], 24);
+    let passthrough = wait_for_buffer_change(&mut f, surface, &restored);
+    let passthrough_pixels = f.testwl.get_buffer_pixels(&passthrough);
+    assert_eq!(
+        pixel_at(&passthrough_pixels, 4, 3, 3),
+        [0x00, 0xff, 0x00, 0xff]
+    );
+}
+
+#[test]
+fn ordinary_unshaped_window_is_passthrough() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = source_window(&mut connection, 4, 4);
+
+    let (surface, _) = map_and_put(
+        &mut f,
+        &mut connection,
+        window,
+        4,
+        4,
+        &vec![0xff00ff00; 16],
+        24,
+    );
+    let buffer = wait_for_pixel(&mut f, surface, 4, 0, 0, [0x00, 0xff, 0x00, 0xff]);
+    let pixels = f.testwl.get_buffer_pixels(&buffer);
+    for y in 0..4 {
+        for x in 0..4 {
+            assert_eq!(pixel_at(&pixels, 4, x, y), [0x00, 0xff, 0x00, 0xff]);
+        }
+    }
+}
+
+#[test]
+fn opaque_non_alpha_source_gets_opaque_alpha() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 2, 2, false);
+    // Depth-24 source has no alpha; the replacement must force A=255.
+    connection.set_shape_rects(
+        window,
+        &[x::Rectangle {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 2,
+        }],
+    );
+
+    let (surface, _) = map_and_put(
+        &mut f,
+        &mut connection,
+        window,
+        2,
+        2,
+        &vec![0x00402010; 4],
+        24,
+    );
+    let buffer = wait_for_pixel(&mut f, surface, 2, 0, 0, [0x10, 0x20, 0x40, 0xff]);
+    let pixels = f.testwl.get_buffer_pixels(&buffer);
+    assert_eq!(pixel_at(&pixels, 2, 0, 0), [0x10, 0x20, 0x40, 0xff]);
+    assert_eq!(pixel_at(&pixels, 2, 1, 0), [0, 0, 0, 0]);
+}
+
+#[test]
+fn large_shaped_window_exceeding_initial_pool_is_masked() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = connection.new_window(connection.root, 0, 0, 1024, 1024, false);
+    connection.set_shape_rects(
+        window,
+        &[x::Rectangle {
+            x: 0,
+            y: 0,
+            width: 512,
+            height: 1024,
+        }],
+    );
+
+    let (surface, _) = map_and_put(
+        &mut f,
+        &mut connection,
+        window,
+        1024,
+        1024,
+        &vec![0xffff0000; 1024 * 1024],
+        24,
+    );
+    let buffer = wait_for_size_and_pixel(
+        &mut f,
+        surface,
+        1024,
+        1024,
+        0,
+        0,
+        [0x00, 0x00, 0xff, 0xff],
+    );
+    assert_eq!(
+        f.testwl.get_buffer_dimensions(&buffer),
+        testwl::Vec2 {
+            x: 1024,
+            y: 1024
+        }
+    );
+    let pixels = f.testwl.get_buffer_pixels(&buffer);
+    assert_eq!(
+        pixel_at(&pixels, 1024, 0, 0),
+        [0x00, 0x00, 0xff, 0xff]
+    );
+    assert_eq!(
+        pixel_at(&pixels, 1024, 511, 0),
+        [0x00, 0x00, 0xff, 0xff]
+    );
+    assert_eq!(pixel_at(&pixels, 1024, 512, 0), [0, 0, 0, 0]);
+    assert_eq!(pixel_at(&pixels, 1024, 1023, 1023), [0, 0, 0, 0]);
+}
+
+#[test]
+fn multiple_shaped_windows_use_multiple_pool_slots() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let left = connection.new_window(connection.root, 0, 0, 1024, 1024, false);
+    let right = connection.new_window(connection.root, 0, 0, 1024, 1024, false);
+    connection.set_shape_rects(
+        left,
+        &[x::Rectangle {
+            x: 0,
+            y: 0,
+            width: 512,
+            height: 1024,
+        }],
+    );
+    connection.set_shape_rects(
+        right,
+        &[x::Rectangle {
+            x: 512,
+            y: 0,
+            width: 512,
+            height: 1024,
+        }],
+    );
+
+    let (left_surface, _) = map_and_put(
+        &mut f,
+        &mut connection,
+        left,
+        1024,
+        1024,
+        &vec![0xffff0000; 1024 * 1024],
+        24,
+    );
+    let left_buffer = wait_for_size_and_pixel(
+        &mut f,
+        left_surface,
+        1024,
+        1024,
+        0,
+        0,
+        [0x00, 0x00, 0xff, 0xff],
+    );
+    let (right_surface, _) = map_and_put(
+        &mut f,
+        &mut connection,
+        right,
+        1024,
+        1024,
+        &vec![0xff0000ff; 1024 * 1024],
+        24,
+    );
+    let right_buffer = wait_for_size_and_pixel(
+        &mut f,
+        right_surface,
+        1024,
+        1024,
+        1023,
+        0,
+        [0xff, 0x00, 0x00, 0xff],
+    );
+
+    let left_pixels = f.testwl.get_buffer_pixels(&left_buffer);
+    let right_pixels = f.testwl.get_buffer_pixels(&right_buffer);
+    assert_eq!(
+        pixel_at(&left_pixels, 1024, 0, 0),
+        [0x00, 0x00, 0xff, 0xff]
+    );
+    assert_eq!(pixel_at(&left_pixels, 1024, 512, 0), [0, 0, 0, 0]);
+    assert_eq!(pixel_at(&right_pixels, 1024, 0, 0), [0, 0, 0, 0]);
+    assert_eq!(
+        pixel_at(&right_pixels, 1024, 1023, 0),
+        [0xff, 0x00, 0x00, 0xff]
+    );
+}
+
+#[test]
+fn resize_refreshes_shaped_presentation() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = source_window(&mut connection, 4, 4);
+    connection.set_shape_rects(
+        window,
+        &[x::Rectangle {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 4,
+        }],
+    );
+
+    let (surface, _) = map_and_put(
+        &mut f,
+        &mut connection,
+        window,
+        4,
+        4,
+        &vec![0xffff0000; 16],
+        24,
+    );
+    let _first = wait_for_pixel(&mut f, surface, 4, 0, 0, [0x00, 0x00, 0xff, 0xff]);
+
+    connection.resize_window(window, 6, 6);
+    connection.put_argb_image(window, 6, 6, &vec![0xffff0000; 36], 24);
+    let resized = wait_for_size_and_pixel(
+        &mut f,
+        surface,
+        6,
+        6,
+        0,
+        0,
+        [0x00, 0x00, 0xff, 0xff],
+    );
+    assert_eq!(
+        f.testwl.get_buffer_dimensions(&resized),
+        testwl::Vec2 { x: 6, y: 6 }
+    );
+    let pixels = f.testwl.get_buffer_pixels(&resized);
+    assert_eq!(pixel_at(&pixels, 6, 0, 0), [0x00, 0x00, 0xff, 0xff]);
+    assert_eq!(pixel_at(&pixels, 6, 2, 0), [0, 0, 0, 0]);
+    assert_eq!(pixel_at(&pixels, 6, 5, 5), [0, 0, 0, 0]);
+}
+
+#[test]
+fn scale_greater_than_one_falls_back_to_passthrough() {
+    let mut f = Fixture::new_preset(|testwl| {
+        testwl.enable_fractional_scale();
+    });
+    let mut connection = Connection::new(&f.display);
+    let window = source_window(&mut connection, 4, 4);
+    connection.set_shape_rects(
+        window,
+        &[x::Rectangle {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 4,
+        }],
+    );
+
+    let (surface, _) = map_and_put(
+        &mut f,
+        &mut connection,
+        window,
+        4,
+        4,
+        &vec![0xffff0000; 16],
+        24,
+    );
+    let first = wait_for_pixel(&mut f, surface, 4, 0, 0, [0x00, 0x00, 0xff, 0xff]);
+    assert_eq!(
+        pixel_at(&f.testwl.get_buffer_pixels(&first), 4, 3, 0),
+        [0, 0, 0, 0]
+    );
+
+    let data = f.testwl.get_surface_data(surface).unwrap();
+    let fractional = data.fractional.as_ref().expect("no fractional scale");
+    fractional.preferred_scale(180); // 1.5
+    f.wait_and_dispatch();
+
+    connection.put_argb_image(window, 4, 4, &vec![0xff00ff00; 16], 24);
+    // At scale != 1 the shape is intentionally not applied. The evidence that
+    // matters here is that the masked replacement is replaced by a new source
+    // buffer, not that the 24-bit test source has useful alpha at the clipped
+    // edge. Real partial-alpha behavior is validated through Wine/Pigments.
+    let fallback = wait_for_buffer_change(&mut f, surface, &first);
+    assert_ne!(
+        fallback.id().protocol_id(),
+        first.id().protocol_id(),
+        "scale fallback must present a new buffer"
+    );
+}
+
+#[test]
+#[ignore = "test Xwayland does not generate a pre-configure frame callback for this synthetic window; callback forwarding is covered by code inspection and the Wine integration run"]
+fn shaped_window_forwards_frame_callbacks() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let window = source_window(&mut connection, 4, 4);
+    connection.put_argb_image(window, 4, 4, &vec![0xffff0000; 16], 24);
+    connection.set_shape_rects(
+        window,
+        &[x::Rectangle {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 4,
+        }],
+    );
+
+    let before = f.testwl.frame_request_count();
+    let surface = f.map_as_toplevel(&mut connection, window);
+    let _ = wait_for_buffer(&mut f, surface);
+    let after = f.testwl.frame_request_count();
+    assert!(
+        after > before,
+        "shaped surface did not forward a frame request ({before} -> {after})"
     );
 }

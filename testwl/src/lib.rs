@@ -3,6 +3,7 @@ use std::collections::{hash_map, HashMap, HashSet};
 use std::io::PipeWriter;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -258,11 +259,26 @@ struct PointerState {
     locked: Option<LockedPointer>,
 }
 
+struct ShmPoolData {
+    fd: OwnedFd,
+    size: usize,
+}
+
+struct BufferInfo {
+    pool: WlShmPool,
+    offset: i32,
+    width: i32,
+    height: i32,
+    stride: i32,
+}
+
 struct State {
     surfaces: HashMap<SurfaceId, SurfaceData>,
     outputs: HashMap<WlOutput, Output>,
     positioners: HashMap<PositionerId, PositionerState>,
-    buffers: HashMap<WlBuffer, Vec2>,
+    pools: HashMap<WlShmPool, ShmPoolData>,
+    buffers: HashMap<WlBuffer, BufferInfo>,
+    frame_requests: usize,
     begin: Instant,
     last_surface_id: Option<SurfaceId>,
     created_surfaces: Vec<SurfaceId>,
@@ -294,7 +310,9 @@ impl Default for State {
             surfaces: Default::default(),
             created_surfaces: Default::default(),
             outputs: Default::default(),
+            pools: Default::default(),
             buffers: Default::default(),
+            frame_requests: 0,
             positioners: Default::default(),
             begin: Instant::now(),
             last_surface_id: None,
@@ -970,11 +988,48 @@ impl Server {
 
     #[track_caller]
     pub fn get_buffer_dimensions(&self, buffer: &WlBuffer) -> Vec2 {
-        *self
+        let info = self
             .state
             .buffers
             .get(buffer)
-            .expect("buffer does not exist!")
+            .expect("buffer does not exist!");
+        Vec2 {
+            x: info.width,
+            y: info.height,
+        }
+    }
+
+    /// Read the committed pixel bytes from the client's shared-memory pool.
+    /// This is test-support readback; production code never uses it.
+    #[track_caller]
+    pub fn get_buffer_pixels(&self, buffer: &WlBuffer) -> Vec<u8> {
+        let info = self
+            .state
+            .buffers
+            .get(buffer)
+            .expect("buffer does not exist!");
+        let pool = self
+            .state
+            .pools
+            .get(&info.pool)
+            .expect("shm pool does not exist!");
+        let len = (info.height as usize)
+            .checked_mul(info.stride as usize)
+            .expect("buffer length overflow");
+        assert!(
+            (info.offset as usize).saturating_add(len) <= pool.size,
+            "buffer range exceeds shm pool"
+        );
+        let mut data = vec![0u8; len];
+        let file = std::fs::File::from(pool.fd.try_clone().expect("clone shm fd"));
+        file.read_exact_at(&mut data, info.offset as u64)
+            .expect("read shm buffer");
+        data
+    }
+
+    /// Number of `wl_surface.frame` requests received from the client.
+    pub fn frame_request_count(&self) -> usize {
+        self.state.frame_requests
     }
 }
 
@@ -1872,7 +1927,7 @@ impl Dispatch<XdgWmBase, ()> for State {
 
 impl Dispatch<WlShm, ()> for State {
     fn request(
-        _: &mut Self,
+        state: &mut Self,
         _: &wayland_server::Client,
         _: &WlShm,
         request: <WlShm as Resource>::Request,
@@ -1881,8 +1936,10 @@ impl Dispatch<WlShm, ()> for State {
         data_init: &mut wayland_server::DataInit<'_, Self>,
     ) {
         match request {
-            proto::wl_shm::Request::CreatePool { id, .. } => {
-                data_init.init(id, ());
+            proto::wl_shm::Request::CreatePool { id, fd, size } => {
+                let pool = data_init.init(id, ());
+                let size = usize::try_from(size).expect("negative shm pool size");
+                state.pools.insert(pool, ShmPoolData { fd, size });
             }
             _ => unreachable!(),
         }
@@ -1893,7 +1950,7 @@ impl Dispatch<WlShmPool, ()> for State {
     fn request(
         state: &mut Self,
         _: &wayland_server::Client,
-        _: &WlShmPool,
+        pool: &WlShmPool,
         request: <WlShmPool as Resource>::Request,
         _: &(),
         _: &DisplayHandle,
@@ -1902,19 +1959,34 @@ impl Dispatch<WlShmPool, ()> for State {
         use proto::wl_shm_pool::Request::*;
         match request {
             CreateBuffer {
-                id, width, height, ..
+                id,
+                offset,
+                width,
+                height,
+                stride,
+                ..
             } => {
                 let buf = data_init.init(id, ());
                 state.buffers.insert(
                     buf,
-                    Vec2 {
-                        x: width,
-                        y: height,
+                    BufferInfo {
+                        pool: pool.clone(),
+                        offset,
+                        width,
+                        height,
+                        stride,
                     },
                 );
             }
-            Resize { .. } => {}
-            Destroy => {}
+            Resize { size } => {
+                if let Some(data) = state.pools.get_mut(pool) {
+                    data.size = usize::try_from(size).expect("negative shm pool size");
+                }
+            }
+            Destroy => {
+                // Keep the server-side fd/size so already-created buffers can
+                // still be read back after the client destroys the pool object.
+            }
             other => todo!("unhandled request {other:?}"),
         }
     }
@@ -2030,6 +2102,7 @@ impl Dispatch<WlSurface, ()> for State {
             Frame { callback } => {
                 // XXX: calling done immediately will cause wayland_backend to panic,
                 // report upstream
+                state.frame_requests += 1;
                 state.callbacks.push(data_init.init(callback, ()));
             }
             DamageBuffer {
