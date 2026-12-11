@@ -1,0 +1,39 @@
+# Maintainer: joaobzrr (GitHub: https://github.com/joaobzrr)
+# Experimental WO0092 shape-aware candidate. This package is deliberately
+# distinct from the production xwayland-satellite-patched package and installs
+# a versioned binary name so it cannot replace the production executable.
+pkgname=xwayland-satellite-shape-experimental
+pkgver=0.8.3.2
+pkgrel=1
+pkgdesc="Experimental shape-aware XWayland Satellite (WO0092 candidate)"
+arch=('x86_64')
+url="https://github.com/joaobzrr/xwayland-satellite"
+license=('MPL-2.0')
+depends=('glibc' 'libgcc' 'libxcb' 'xcb-util-cursor' 'xorg-xwayland')
+makedepends=('cargo' 'clang' 'pkgconf')
+options=(!lto)
+source=("xwayland-satellite-wo0092::git+file:///home/bzrr/dev/xwayland-satellite-shape-experiment/source#commit=f62aee59ded1401a0c43752fd270447cb6cd9604")
+sha256sums=('SKIP')
+
+prepare() {
+  cd xwayland-satellite-wo0092
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target x86_64-unknown-linux-gnu
+}
+
+build() {
+  cd xwayland-satellite-wo0092
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+package() {
+  cd xwayland-satellite-wo0092
+  install -Dm755 target/release/xwayland-satellite \
+    "$pkgdir/usr/bin/xwayland-satellite-shape-experimental"
+  install -Dm644 LICENSE \
+    "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 xwayland-satellite.man \
+    "$pkgdir/usr/share/man/man1/xwayland-satellite-shape-experimental.1"
+}
